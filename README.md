@@ -1,12 +1,20 @@
 # xin
 
-The most infuriating aspect of nix[os] is the toolchain that is spread across countless commands with little uniformity — it's a mess — xin is the saner front door.
+The most infuriating aspect of `NixOS` is the toolchain that is spread across two douzen commands with little uniformity, it's a mess — xin is the saner front door to _my configuration_. It is a CLI tool designed to consolidate and extend the commands and features within the `nix` ecosystem bundled behind a single command that makes sense for my average smooth brain.
 
-It is a CLI tool for managing **my** [configuration](https://github.com/goon/nixos): rebuilds, generations, rollback, host management, garbage collection, run, shell and search, all behind a single command that makes sense for your average smooth brain human. Build output and closure diffs are rendered by the bundled [rom](https://github.com/manic-systems/rom) and [dix](https://github.com/manic-systems/dix) (`xin`'s package carries both, so neither needs installing separately).
+> [!TIP]
+> If you're **not** me, you should probably use [nh](https://github.com/nix-community/nh) instead.
 
-Scope: NixOS flakes exposing `nixosConfigurations`, on `x86_64-linux`/`aarch64-linux`. nix-darwin and non-flake configurations are out of scope (the profile commands `generations`/`rollback`/`clean` work repo-free on any NixOS).
+- Build output and closure diffs are rendered by the bundled [rom](https://github.com/manic-systems/rom) and [dix](https://github.com/manic-systems/dix) tools. Thank you to the author(s) for doing the hard part.
 
 Overengineered in Rust, because isn't everything these days.
+
+## Scope
+
+The tool only targets `NixOS` flakes exposing `nixosConfigurations`.
+
+- `nix-darwin` - _unsupported_.
+- `nix-channels` - _unsupported_.
 
 ## Install
 
@@ -20,8 +28,8 @@ xin.inputs.nixpkgs.follows = "nixpkgs";
 environment.systemPackages = [ inputs.xin.packages.${pkgs.stdenv.hostPlatform.system}.default ];
 ```
 
-Or use the NixOS module, which also installs `xin`, declares the default
-repo (`/etc/xin/repo`), and can run `xin clean` on a timer:
+Or use the NixOS module, which also installs `xin`, exports the default
+flake as `XIN_FLAKE`, and can run `xin clean` on a timer:
 
 ```nix
 # flake.nix modules list
@@ -30,7 +38,8 @@ inputs.xin.nixosModules.default
 # configuration.nix
 programs.xin = {
   enable = true;
-  repo = "/home/michael/.nixos"; # declarative default; `xin repo set` still overrides per-user
+  flake = "/home/user/flakelocation"; # directory containing flake.nix; exported as XIN_FLAKE (override with --flake or your own XIN_FLAKE export)
+  # dirtyWarning = false; # don't warn on uncommitted changes (exports XIN_DIRTY_WARNING=0; default = true)
   clean = {
     enable = true;      # weekly systemd timer
     dates = "weekly";   # systemd.time calendar expression
@@ -39,11 +48,3 @@ programs.xin = {
   };
 };
 ```
-
-Run it...
-
-```sh
-xin
-```
-
-Shell completions: `eval "$(xin completion zsh)"` (likewise `bash`/`fish`).

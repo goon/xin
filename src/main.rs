@@ -1,5 +1,5 @@
+mod flake;
 mod nix;
-mod repo;
 mod search;
 mod ui;
 
@@ -16,7 +16,7 @@ struct CmdSpec {
     desc: &'static str,
 }
 
-const GROUPS: &[&str] = &["SYSTEM", "REPO", "PACKAGES", "HOSTS", "GENERAL"];
+const GROUPS: &[&str] = &["SYSTEM", "FLAKE", "PACKAGES", "HOSTS", "GENERAL"];
 
 const SPECS: &[CmdSpec] = &[
     CmdSpec {
@@ -86,10 +86,10 @@ const SPECS: &[CmdSpec] = &[
         desc: "open a shell in the flake",
     },
     CmdSpec {
-        name: "repo",
-        group: "REPO",
-        usage: "repo [show|path|set [path]|unset]",
-        desc: "show or set the declared repo path",
+        name: "flake",
+        group: "FLAKE",
+        usage: "flake [show|path]",
+        desc: "show the resolved flake path",
     },
     CmdSpec {
         name: "search",
@@ -260,86 +260,14 @@ fn did_you_mean(word: &str) -> Option<&'static str> {
     }
 }
 
-fn choose_declared(input: &str, candidate: Option<&Path>) -> Result<PathBuf, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        candidate
-            .map(|c| c.to_path_buf())
-            .ok_or_else(|| "empty answer and no detected flake".to_string())
-    } else {
-        repo::validate_repo(&repo::expand_home(trimmed))
-    }
-}
-
-fn prompt_declare(candidate: Option<&Path>) -> Result<PathBuf, String> {
-    let candidate = candidate.map(|c| c.to_path_buf());
-    loop {
-        match &candidate {
-            Some(c) => eprint!(
-                "xin: no repo declared yet\nDetected flake: {} [Enter to accept, or type a path]: ",
-                c.display()
-            ),
-            None => eprint!("xin: no repo declared yet\nPath to your NixOS flake: "),
-        }
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        let n = std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("declaration aborted; save one with xin repo set <path>".into());
-        }
-        match choose_declared(&line, candidate.as_deref()) {
-            Ok(root) => {
-                repo::save_repo(&root)?;
-                return Ok(root);
-            }
-            Err(e) => {
-                eprintln!("\n{}: {} (try again, Ctrl-C to abort)", pfx(), e);
-            }
-        }
-    }
-}
-
-fn needs_declaration(explicit: Option<&Path>) -> bool {
-    explicit.is_none() && repo::load_saved_repo().is_none() && repo::load_system_repo().is_none()
-}
-
-fn need_repo(explicit: Option<&Path>, allow_prompt: bool) -> Result<repo::ResolvedRepo, String> {
-    let res = repo::resolve_repo(explicit);
-    let undeclared = match &res {
-        Ok(r) => r.source == repo::RepoSource::Walkup,
-        Err(_) => true,
-    };
-    if !(undeclared && needs_declaration(explicit)) {
-        return res;
-    }
-    let candidate = match &res {
-        Ok(r) => Some(r.root.clone()),
-        Err(_) => repo::find_candidate(),
-    };
-    if allow_prompt && std::io::stdin().is_terminal() {
-        let root = prompt_declare(candidate.as_deref())?;
-        return Ok(repo::ResolvedRepo {
-            root,
-            source: repo::RepoSource::Saved,
-        });
-    }
-    Err(match &candidate {
-        Some(c) => format!(
-            "no repo declared yet (detected {}); run xin repo set <path> or xin repo set {}",
-            c.display(),
-            c.display()
-        ),
-        None => format!(
-            "no repo declared yet; run xin repo set <path> to save one to {}",
-            repo::saved_repo_file().display()
-        ),
-    })
+/// `XIN_DIRTY_WARNING` gate: on unless explicitly set to a falsy
+/// value (`0`/`false`/`no`/`off`, as with NH's boolean env vars).
+fn dirty_warning_on(v: Option<&str>) -> bool {
+    !matches!(v, Some("0" | "false" | "no" | "off"))
 }
 
 fn resolve_or_err(explicit: Option<&Path>) -> Result<PathBuf, i32> {
-    need_repo(explicit, true).map(|r| r.root).map_err(|e| {
+    flake::resolve_flake(explicit).map(|r| r.root).map_err(|e| {
         err_line(&e);
         1
     })
@@ -362,7 +290,7 @@ fn require_host(hosts: &[String], requested: Option<String>) -> Result<String, i
             validate_host(hosts, &h)?;
             Ok(h)
         }
-        None => repo::hostname()
+        None => flake::hostname()
             .filter(|h| hosts.iter().any(|x| x == h))
             .ok_or_else(|| {
                 err_line(&format!(
@@ -376,13 +304,13 @@ fn require_host(hosts: &[String], requested: Option<String>) -> Result<String, i
 
 fn status_lines(
     p: &Paint,
-    root_res: &Result<repo::ResolvedRepo, String>,
+    root_res: &Result<flake::ResolvedFlake, String>,
     width: usize,
 ) -> Vec<String> {
     let r = p.reset;
     let mut panels: Vec<Vec<String>> = Vec::new();
 
-    let repo_lines: Vec<String> = match root_res {
+    let flake_lines: Vec<String> = match root_res {
         Ok(resolved) => {
             let root = &resolved.root;
             let mut lines = vec![
@@ -416,16 +344,16 @@ fn status_lines(
         Err(e) => vec![
             format!("{}✗ {}{}", p.error, e, r),
             format!(
-                "{}hint{} declare it with xin repo set <path>, or pass --repo <path>",
+                "{}hint{} specify it with --flake <path> or XIN_FLAKE, or run inside a flake",
                 p.faint, r
             ),
         ],
     };
-    panels.push(panel(p, "01 · REPO", "", &repo_lines, width));
+    panels.push(panel(p, "01 · FLAKE", "", &flake_lines, width));
 
     if let Ok(resolved) = root_res {
         let root = &resolved.root;
-        let hosts = repo::discover_hosts(root);
+        let hosts = flake::discover_hosts(root);
         let host_lines: Vec<String> = if hosts.is_empty() {
             vec![format!(
                 "{}✗ no nixosConfigurations found in flake at {}{}",
@@ -434,7 +362,7 @@ fn status_lines(
                 r
             )]
         } else {
-            match repo::hostname() {
+            match flake::hostname() {
                 Some(h) if hosts.contains(&h) => vec![
                     format!("{}●{} {h} (this machine)", p.success, r),
                     format!("{}hosts:{} {}", p.faint, r, hosts.join(", ")),
@@ -466,7 +394,7 @@ fn status_lines(
         ("search [term]", "run <pkg>"),
         ("hosts", "doctor"),
         ("check --all", "clean"),
-        ("repo", "--help"),
+        ("flake", "--help"),
     ];
     let cmd_lines: Vec<String> = if inner >= 50 {
         let left_w = pairs.iter().map(|(l, _)| 4 + l.len()).max().unwrap_or(0);
@@ -516,11 +444,11 @@ fn elevation_status() -> Option<String> {
 }
 
 fn cmd_status_json(explicit: Option<&Path>) -> i32 {
-    let resolved = repo::resolve_repo(explicit);
-    let (repo_v, hosts, git_v, error_v, code) = match &resolved {
+    let resolved = flake::resolve_flake(explicit);
+    let (flake_v, hosts, git_v, error_v, code) = match &resolved {
         Ok(r) => (
             serde_json::json!({"root": r.root.to_string_lossy(), "source": r.source.label()}),
-            repo::discover_hosts(&r.root),
+            flake::discover_hosts(&r.root),
             match nix::git_info(&r.root) {
                 Some((branch, dirty)) => {
                     serde_json::json!({"branch": branch, "dirty": dirty})
@@ -551,9 +479,9 @@ fn cmd_status_json(explicit: Option<&Path>) -> i32 {
         tools.insert(t.into(), v);
     }
     let v = serde_json::json!({
-        "repo": repo_v,
+        "flake": flake_v,
         "error": error_v,
-        "hostname": repo::hostname(),
+        "hostname": flake::hostname(),
         "hosts": hosts,
         "git": git_v,
         "generation": gen_v,
@@ -567,7 +495,7 @@ fn cmd_status_json(explicit: Option<&Path>) -> i32 {
 fn cmd_status(explicit: Option<&Path>) -> i32 {
     let p = Paint::new(false);
     let width = ui::term_width_fd(libc::STDOUT_FILENO).clamp(20, 80);
-    let res = need_repo(explicit, true);
+    let res = flake::resolve_flake(explicit);
     let code = if res.is_err() { 1 } else { 0 };
     let lines = status_lines(&p, &res, width);
     ui::print_guarded(&(lines.join("\n") + "\n"), false);
@@ -586,7 +514,7 @@ fn cmd_hosts(root: &Path, args: &[String], p: &Paint) -> i32 {
             other => return usage_line_err(&format!("xin hosts: unknown option {other}")),
         }
     }
-    let hosts = repo::discover_hosts(root);
+    let hosts = flake::discover_hosts(root);
     if json {
         println!(
             "{}",
@@ -595,7 +523,7 @@ fn cmd_hosts(root: &Path, args: &[String], p: &Paint) -> i32 {
         return 0;
     }
     let width = ui::term_width_fd(libc::STDOUT_FILENO).clamp(20, 80);
-    let current = repo::hostname();
+    let current = flake::hostname();
     let lines: Vec<String> = if hosts.is_empty() {
         vec![format!(
             "{}✗ no nixosConfigurations found in flake at {}{}",
@@ -632,19 +560,19 @@ fn cmd_hosts(root: &Path, args: &[String], p: &Paint) -> i32 {
         0
     }
 }
-fn cmd_repo(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
+fn cmd_flake(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("show");
     let r = p.reset;
     match sub {
         "-h" | "--help" => {
-            println!("usage: xin repo [show|path|set [path]|unset]");
+            println!("usage: xin flake [show|path]");
             0
         }
         "show" => {
             if args.len() > 1 {
-                return usage_line_err("xin repo [show|path|set [path]|unset]");
+                return usage_line_err("xin flake [show|path]");
             }
-            let resolved = repo::resolve_repo(explicit);
+            let resolved = flake::resolve_flake(explicit);
             let mut lines: Vec<String> = Vec::new();
             let right = match &resolved {
                 Ok(res) => {
@@ -657,21 +585,12 @@ fn cmd_repo(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
                     "undeclared".into()
                 }
             };
-            match repo::load_saved_repo() {
-                Some(saved) => lines.push(format!("{}saved{} {}", p.faint, r, saved.display())),
-                None => lines.push(format!(
-                    "{}saved{} none — {}",
-                    p.faint,
-                    r,
-                    repo::saved_repo_file().display()
-                )),
-            }
             lines.push(format!(
-                "{}update:{} xin repo set <path> · clear: xin repo unset",
+                "{}specify:{} --flake <path> or XIN_FLAKE env",
                 p.faint, r
             ));
             let width = ui::term_width_fd(libc::STDOUT_FILENO).clamp(20, 80);
-            let out = panel(p, "REPO", &right, &lines, width);
+            let out = panel(p, "FLAKE", &right, &lines, width);
             ui::print_guarded(&(out.join("\n") + "\n"), false);
             if resolved.is_err() {
                 1
@@ -681,9 +600,9 @@ fn cmd_repo(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
         }
         "path" => {
             if args.len() > 1 {
-                return usage_line_err("xin repo path");
+                return usage_line_err("xin flake path");
             }
-            match repo::resolve_repo(explicit) {
+            match flake::resolve_flake(explicit) {
                 Ok(res) => {
                     println!("{}", res.root.display());
                     0
@@ -694,76 +613,9 @@ fn cmd_repo(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
                 }
             }
         }
-        "set" => {
-            if args.len() > 2 {
-                return usage_line_err("xin repo set [path]");
-            }
-            let root = match args.get(1) {
-                Some(path) => match repo::validate_repo(&repo::expand_home(path)) {
-                    Ok(root) => root,
-                    Err(e) => {
-                        err_line(&e);
-                        return 1;
-                    }
-                },
-                None => {
-                    if !std::io::stdin().is_terminal() {
-                        err_line("repo set needs a path (stdin is not a terminal)");
-                        return 1;
-                    }
-                    match prompt_declare(repo::find_candidate().as_deref()) {
-                        Ok(root) => root,
-                        Err(e) => {
-                            err_line(&e);
-                            return 1;
-                        }
-                    }
-                }
-            };
-            match repo::save_repo(&root) {
-                Ok(file) => {
-                    println!(
-                        "{}✓{} saved repo {} ({})",
-                        p.success,
-                        r,
-                        root.display(),
-                        file.display()
-                    );
-                    0
-                }
-                Err(e) => {
-                    err_line(&e);
-                    1
-                }
-            }
-        }
-        "unset" => {
-            if args.len() > 1 {
-                return usage_line_err("xin repo unset");
-            }
-            match repo::clear_saved_repo() {
-                Ok(true) => {
-                    println!(
-                        "{}✓{} cleared saved repo ({})",
-                        p.success,
-                        r,
-                        repo::saved_repo_file().display()
-                    );
-                    0
-                }
-                Ok(false) => {
-                    println!("{}no saved repo declaration to clear{}", p.faint, r);
-                    0
-                }
-                Err(e) => {
-                    err_line(&e);
-                    1
-                }
-            }
-        }
         other => {
             err_line(&format!(
-                "unknown repo subcommand '{other}'. Valid: show, path, set, unset"
+                "unknown flake subcommand '{other}'. Valid: show, path"
             ));
             2
         }
@@ -787,49 +639,17 @@ fn cmd_doctor(explicit: Option<&Path>, p: &Paint) -> i32 {
         Some(e) => rows.push((0, "elevate", e)),
         None => rows.push((2, "elevate", "no doas/sudo/run0/pkexec on PATH".into())),
     }
-    let resolved = need_repo(explicit, false);
+    let resolved = flake::resolve_flake(explicit);
     let mut failures = 0usize;
     match &resolved {
         Ok(resolved) => {
             let root = &resolved.root;
             rows.push((
                 0,
-                "repo",
+                "flake",
                 format!("{} ({})", root.display(), resolved.source.label()),
             ));
-            match repo::load_saved_repo() {
-                Some(saved) => rows.push((
-                    0,
-                    "saved",
-                    format!(
-                        "{} ({})",
-                        saved.display(),
-                        repo::saved_repo_file().display()
-                    ),
-                )),
-                None => rows.push((
-                    0,
-                    "saved",
-                    format!("not declared ({})", repo::saved_repo_file().display()),
-                )),
-            }
-            match repo::load_system_repo() {
-                Some(system) => rows.push((
-                    0,
-                    "system",
-                    format!(
-                        "{} ({})",
-                        system.display(),
-                        repo::system_repo_file().display()
-                    ),
-                )),
-                None => rows.push((
-                    0,
-                    "system",
-                    format!("not declared ({})", repo::system_repo_file().display()),
-                )),
-            }
-            let hosts = repo::discover_hosts(root);
+            let hosts = flake::discover_hosts(root);
             if hosts.is_empty() {
                 rows.push((
                     2,
@@ -851,10 +671,7 @@ fn cmd_doctor(explicit: Option<&Path>, p: &Paint) -> i32 {
             }
         }
         Err(e) => {
-            rows.push((2, "repo", e.clone()));
-            if repo::load_saved_repo().is_some() {
-                rows.push((2, "saved", "stale declaration".into()));
-            }
+            rows.push((2, "flake", e.clone()));
         }
     }
     for (status, _, _) in &rows {
@@ -925,7 +742,7 @@ fn cmd_check(root: &Path, args: &[String], p: &Paint) -> i32 {
         return code;
     }
     if all {
-        let hosts = repo::discover_hosts(root);
+        let hosts = flake::discover_hosts(root);
         if hosts.is_empty() {
             err_line(&format!(
                 "no nixosConfigurations found in flake at {}",
@@ -1326,7 +1143,7 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
         "clean" => return cmd_clean(args, &p),
         _ => {}
     }
-    let hosts = repo::discover_hosts(root);
+    let hosts = flake::discover_hosts(root);
     let parsed = match parse_system_args(cmd, args, &hosts) {
         Ok(v) => v,
         Err(e) => {
@@ -1339,7 +1156,7 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
         Err(code) => return code,
     };
     // Activating another host's closure on this machine is never right.
-    let hn = repo::hostname();
+    let hn = flake::hostname();
     if cmd != "build" && !parsed.dry && activation_blocked(&host, hn.as_deref()) {
         err_line(&format!(
             "host '{host}' is not this machine (hostname '{}'); refusing to activate — use xin build {host} to build only",
@@ -1348,7 +1165,7 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
         return 1;
     }
     if let Some((_, dirty)) = nix::git_info(root) {
-        if dirty {
+        if dirty && dirty_warning_on(std::env::var("XIN_DIRTY_WARNING").ok().as_deref()) {
             err_line("warning: working tree has uncommitted changes; build may not match HEAD");
         }
     }
@@ -1924,16 +1741,13 @@ fn cmd_shell_cmd(root: Option<&Path>, args: &[String]) -> i32 {
     exec_or_err("nix", argv, root.unwrap_or(Path::new(".")))
 }
 
-/// Repo root if one is declared/resolvable, else None (bare `nix`
-/// semantics). An explicit --repo or a stale declaration still errors.
+/// Flake root if resolvable, else None (bare `nix` semantics). An
+/// explicit --flake or a stale XIN_FLAKE still errors.
 fn resolve_optional(explicit: Option<&Path>) -> Result<Option<PathBuf>, i32> {
-    match repo::resolve_repo(explicit) {
+    match flake::resolve_flake(explicit) {
         Ok(r) => Ok(Some(r.root)),
         Err(e) => {
-            if explicit.is_some()
-                || repo::load_saved_repo().is_some()
-                || repo::load_system_repo().is_some()
-            {
+            if explicit.is_some() || flake::env_flake().is_some() {
                 err_line(&e);
                 Err(1)
             } else {
@@ -1971,7 +1785,7 @@ fn completion_words(cmd: &str) -> &'static str {
         }
         "clean" => "--keep --keep-since -n --dry -a --ask -h --help",
         "check" => "-a --all -h --help",
-        "repo" => "show path set unset -h --help",
+        "flake" => "show path -h --help",
         "completion" => "bash zsh fish -h --help",
         _ => "-h --help",
     }
@@ -1989,7 +1803,7 @@ fn completion_bash() -> String {
          COMPREPLY=( $(compgen -W \"",
     );
     out.push_str(&cmds.join(" "));
-    out.push_str(" --help --version -h -V --repo\" -- \"$cur\") )\n        return\n    fi\n    case \"${COMP_WORDS[1]}\" in\n");
+    out.push_str(" --help --version -h -V --flake\" -- \"$cur\") )\n        return\n    fi\n    case \"${COMP_WORDS[1]}\" in\n");
     for s in SPECS {
         out.push_str(&format!(
             "        {}) words=\"{}\" ;;\n",
@@ -2026,7 +1840,7 @@ fn completion_fish() -> String {
     let cmds: Vec<&str> = SPECS.iter().map(|s| s.name).collect();
     let mut out = String::from("# fish completion for xin (generated by `xin completion fish`)\n");
     out.push_str(&format!(
-        "complete -c xin -f -n '__fish_use_subcommand' -a '{} --help --version -h -V --repo'\n",
+        "complete -c xin -f -n '__fish_use_subcommand' -a '{} --help --version -h -V --flake'\n",
         cmds.join(" ")
     ));
     for s in SPECS {
@@ -2065,14 +1879,14 @@ fn run() -> i32 {
     let mut explicit: Option<PathBuf> = None;
     let mut idx = 0;
     while idx < args.len() {
-        if args[idx] == "--repo" {
+        if args[idx] == "--flake" {
             let Some(v) = args.get(idx + 1) else {
-                err_line("--repo needs a path");
+                err_line("--flake needs a path");
                 return 2;
             };
             explicit = Some(PathBuf::from(v));
             idx += 2;
-        } else if let Some(v) = args[idx].strip_prefix("--repo=") {
+        } else if let Some(v) = args[idx].strip_prefix("--flake=") {
             explicit = Some(PathBuf::from(v));
             idx += 1;
         } else {
@@ -2112,7 +1926,7 @@ fn run() -> i32 {
             }
         }
         // generations/rollback/clean act on this machine's profiles and
-        // must work without a declared repo (e.g. xin clean as root).
+        // must work without a resolved flake (e.g. xin clean as root).
         "generations" | "rollback" | "clean" => cmd_system(Path::new("."), cmd, &cargs),
         "check" => match resolve_or_err(explicit.as_deref()) {
             Ok(root) => cmd_check(&root, &cargs, &p),
@@ -2143,7 +1957,7 @@ fn run() -> i32 {
             Ok(root) => cmd_shell_cmd(root.as_deref(), &cargs),
             Err(code) => code,
         },
-        "repo" => cmd_repo(explicit.as_deref(), &cargs, &p),
+        "flake" => cmd_flake(explicit.as_deref(), &cargs, &p),
         "hosts" => match resolve_or_err(explicit.as_deref()) {
             Ok(root) => cmd_hosts(&root, &cargs, &p),
             Err(code) => code,
@@ -2189,7 +2003,7 @@ mod tests {
             assert!(!s.usage.is_empty() && !s.desc.is_empty(), "{}", s.name);
         }
         assert!(spec_by_name("switch").is_some());
-        assert_eq!(spec_by_name("repo").map(|s| s.group), Some("REPO"));
+        assert_eq!(spec_by_name("flake").map(|s| s.group), Some("FLAKE"));
         assert!(spec_by_name("nope").is_none());
     }
 
@@ -2279,17 +2093,20 @@ mod tests {
     }
 
     #[test]
-    fn choose_declared_accepts_candidate_and_subdir() {
-        let root = std::env::temp_dir().join(format!("xin-test-{}-choose", std::process::id()));
-        std::fs::create_dir_all(root.join("hosts/desktop")).unwrap();
-        std::fs::write(root.join("flake.nix"), "").unwrap();
-        assert_eq!(choose_declared("", Some(&root)).unwrap(), root);
-        assert_eq!(choose_declared("  \n", Some(&root)).unwrap(), root);
-        let sub = root.join("hosts/desktop");
-        assert_eq!(choose_declared(&sub.to_string_lossy(), None).unwrap(), root);
-        assert!(choose_declared("", None).is_err());
-        assert!(choose_declared("/definitely/not/a/flake", None).is_err());
-        std::fs::remove_dir_all(&root).ok();
+    fn dirty_warning_defaults_on_unless_explicitly_off() {
+        for v in [
+            None,
+            Some("1"),
+            Some("true"),
+            Some("yes"),
+            Some("on"),
+            Some("garbage"),
+        ] {
+            assert!(dirty_warning_on(v), "{v:?} should warn");
+        }
+        for v in ["0", "false", "no", "off"] {
+            assert!(!dirty_warning_on(Some(v)), "{v:?} should suppress");
+        }
     }
 
     #[test]
@@ -2375,9 +2192,9 @@ mod tests {
     }
 
     #[test]
-    fn status_lines_without_repo_still_render() {
+    fn status_lines_without_flake_still_render() {
         let p = Paint::plain();
-        let res: Result<repo::ResolvedRepo, String> = Err("no flake here".into());
+        let res: Result<flake::ResolvedFlake, String> = Err("no flake here".into());
         for w in [40usize, 80] {
             let lines = status_lines(&p, &res, w);
             for l in &lines {
@@ -2385,7 +2202,7 @@ mod tests {
             }
             let joined = lines.join("\n");
             assert!(
-                joined.contains("REPO") && joined.contains("COMMANDS"),
+                joined.contains("FLAKE") && joined.contains("COMMANDS"),
                 "{w}"
             );
         }

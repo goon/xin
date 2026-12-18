@@ -31,13 +31,22 @@
               description = "The xin package to install.";
             };
 
-            repo = lib.mkOption {
+            flake = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
               description = ''
-                Default flake repository path, written to /etc/xin/repo.
-                Overridden by --repo and by a per-user declaration
-                saved with `xin repo set`.
+                Default flake path (directory containing flake.nix),
+                exported as XIN_FLAKE. Overridden by --flake and by a
+                manually exported XIN_FLAKE.
+              '';
+            };
+
+            dirtyWarning = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = ''
+                Warn when the flake working tree has uncommitted
+                changes. Exported as XIN_DIRTY_WARNING (1/0).
               '';
             };
 
@@ -81,8 +90,8 @@
                 message = "programs.xin.clean.keep must be at least 1";
               }
               {
-                assertion = cfg.repo == null || !(lib.hasSuffix ".nix" cfg.repo);
-                message = "programs.xin.repo must be a directory, not a nix file";
+                assertion = cfg.flake == null || !(lib.hasSuffix ".nix" cfg.flake);
+                message = "programs.xin.flake must be a directory, not a nix file";
               }
             ];
 
@@ -92,8 +101,10 @@
 
             environment = {
               systemPackages = [ cfg.package ];
-              etc = lib.mkIf (cfg.repo != null) {
-                "xin/repo".text = cfg.repo + "\n";
+              sessionVariables = lib.optionalAttrs (cfg.flake != null) {
+                XIN_FLAKE = cfg.flake;
+              } // {
+                XIN_DIRTY_WARNING = if cfg.dirtyWarning then "1" else "0";
               };
             };
 
