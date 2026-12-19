@@ -116,9 +116,7 @@ pub fn resolve_with(
             });
         }
     }
-    Err("no flake specified; pass --flake <path>, set XIN_FLAKE \
-         (or programs.xin.flake), or run inside a flake"
-        .into())
+    Err("flake not found — run inside flake directory or pass --flake <path>".into())
 }
 
 pub fn resolve_flake(explicit: Option<&Path>) -> Result<ResolvedFlake, String> {
