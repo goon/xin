@@ -488,42 +488,11 @@ fn load_index(root: Option<&Path>, refresh: bool) -> Result<Vec<SearchHit>, Stri
     Ok(hits)
 }
 
-pub fn cmd(root: Option<&Path>, args: &[String], p: &Paint) -> i32 {
-    let mut json = false;
-    let mut refresh = false;
-    let mut limit: Option<usize> = None;
-    let mut terms: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "usage: xin search [term] [--json] [--limit N] [--refresh]\n\ninteractive package browser; --json for scripts"
-                );
-                return 0;
-            }
-            "--json" | "-j" => json = true,
-            "--refresh" => refresh = true,
-            "--limit" => {
-                i += 1;
-                match args.get(i).and_then(|n| n.parse::<usize>().ok()) {
-                    Some(n) => limit = Some(n),
-                    None => return usage_line_err("xin search --limit <N>"),
-                }
-            }
-            _ if a.starts_with("--limit=") => match a["--limit=".len()..].parse::<usize>() {
-                Ok(n) => limit = Some(n),
-                Err(_) => return usage_line_err("xin search --limit <N>"),
-            },
-            _ if a.starts_with('-') => {
-                return usage_line_err(&format!("xin search: unknown option {a}"));
-            }
-            _ => terms.push(a.clone()),
-        }
-        i += 1;
-    }
-    let query = terms.join(" ");
+pub fn cmd(root: Option<&Path>, opts: &crate::cli::SearchCmd, p: &Paint) -> i32 {
+    let json = opts.json;
+    let refresh = opts.refresh;
+    let limit = opts.limit;
+    let query = opts.terms.join(" ");
     if json || !std::io::stdout().is_terminal() {
         if query.trim().is_empty() {
             return usage_line_err("xin search <term> [--json] [--limit N]");
@@ -1217,7 +1186,7 @@ fn run_tui(
                 if let Some(&i) = app.matches.get(app.selected) {
                     let name = attr_ref(&hits[i].attr);
                     drop(term);
-                    return crate::cmd_run(root, &[name]);
+                    return crate::cmd_run(root, &name, &[]);
                 }
             }
             Key::CtrlS => {

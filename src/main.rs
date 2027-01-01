@@ -1,3 +1,4 @@
+mod cli;
 mod flake;
 mod nix;
 mod search;
@@ -7,143 +8,8 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ui::{fit, panel, Paint};
-
-struct CmdSpec {
-    name: &'static str,
-    group: &'static str,
-    usage: &'static str,
-    desc: &'static str,
-}
-
-const GROUPS: &[&str] = &["SYSTEM", "FLAKE", "PACKAGES", "HOSTS", "GENERAL"];
-
-const SPECS: &[CmdSpec] = &[
-    CmdSpec {
-        name: "build",
-        group: "SYSTEM",
-        usage: "build [host] [options] [-- nix args]",
-        desc: "build system configuration",
-    },
-    CmdSpec {
-        name: "boot",
-        group: "SYSTEM",
-        usage: "boot [host] [options] [-- nix args]",
-        desc: "build + set boot default",
-    },
-    CmdSpec {
-        name: "switch",
-        group: "SYSTEM",
-        usage: "switch [host] [options] [-- nix args]",
-        desc: "build + activate + boot default",
-    },
-    CmdSpec {
-        name: "test",
-        group: "SYSTEM",
-        usage: "test [host] [options] [-- nix args]",
-        desc: "build + activate (not boot default)",
-    },
-    CmdSpec {
-        name: "update",
-        group: "SYSTEM",
-        usage: "update [host] [input...] [options]",
-        desc: "update flake inputs, then switch",
-    },
-    CmdSpec {
-        name: "generations",
-        group: "SYSTEM",
-        usage: "generations [--json]",
-        desc: "list system generations",
-    },
-    CmdSpec {
-        name: "rollback",
-        group: "SYSTEM",
-        usage: "rollback [--to N] [options]",
-        desc: "roll back to previous generation",
-    },
-    CmdSpec {
-        name: "clean",
-        group: "SYSTEM",
-        usage: "clean [--keep N] [--keep-since DUR] [--dry]",
-        desc: "delete old generations, keep 5",
-    },
-    CmdSpec {
-        name: "check",
-        group: "SYSTEM",
-        usage: "check [--all] [nix args]",
-        desc: "nix flake check (+ evaluate all hosts)",
-    },
-    CmdSpec {
-        name: "fmt",
-        group: "SYSTEM",
-        usage: "fmt [args]",
-        desc: "nix fmt",
-    },
-    CmdSpec {
-        name: "dir",
-        group: "SYSTEM",
-        usage: "dir",
-        desc: "open a shell in the flake",
-    },
-    CmdSpec {
-        name: "flake",
-        group: "FLAKE",
-        usage: "flake [show|path]",
-        desc: "show the resolved flake path",
-    },
-    CmdSpec {
-        name: "search",
-        group: "PACKAGES",
-        usage: "search [term] [--json] [--limit N]",
-        desc: "interactive package browser (--json for scripts)",
-    },
-    CmdSpec {
-        name: "run",
-        group: "PACKAGES",
-        usage: "run <pkg> [args]",
-        desc: "nix run nixpkgs#<pkg>",
-    },
-    CmdSpec {
-        name: "shell",
-        group: "PACKAGES",
-        usage: "shell <pkg>...",
-        desc: "nix shell nixpkgs#<pkg>...",
-    },
-    CmdSpec {
-        name: "hosts",
-        group: "HOSTS",
-        usage: "hosts [--json]",
-        desc: "list hosts (nixosConfigurations)",
-    },
-    CmdSpec {
-        name: "doctor",
-        group: "HOSTS",
-        usage: "doctor",
-        desc: "check paths, tools and hosts",
-    },
-    CmdSpec {
-        name: "completion",
-        group: "GENERAL",
-        usage: "completion <bash|zsh|fish>",
-        desc: "print shell completions",
-    },
-    CmdSpec {
-        name: "help",
-        group: "GENERAL",
-        usage: "--help, -h",
-        desc: "show this help",
-    },
-    CmdSpec {
-        name: "version",
-        group: "GENERAL",
-        usage: "--version, -V",
-        desc: "print version",
-    },
-];
-
-fn spec_by_name(name: &str) -> Option<&'static CmdSpec> {
-    SPECS.iter().find(|s| s.name == name)
-}
+use clap::{CommandFactory, Parser};
+use ui::{fit, panel, section, Paint};
 
 fn pfx() -> String {
     let p = Paint::new(true);
@@ -157,77 +23,6 @@ fn err_line(msg: &str) {
 fn usage_line_err(line: &str) -> i32 {
     eprintln!("usage: {line}");
     2
-}
-
-fn help_lines(p: &Paint, err: bool, width: usize) -> Vec<String> {
-    let (b, r) = (p.bold(), p.reset);
-    let inner = width.saturating_sub(4);
-    let mut lines: Vec<String> = Vec::new();
-    if !err {
-        for l in p.header().split('\n') {
-            lines.push(fit(l, width, r));
-        }
-        lines.push(String::new());
-    }
-    let colw = SPECS
-        .iter()
-        .map(|s| s.usage.chars().count())
-        .max()
-        .unwrap_or(0);
-    let indent = 2 + colw + 1;
-    let mut body: Vec<String> = Vec::new();
-    for group in GROUPS {
-        let rows: Vec<&CmdSpec> = SPECS.iter().filter(|s| s.group == *group).collect();
-        if rows.is_empty() {
-            continue;
-        }
-        let dashes = inner.saturating_sub(group.len() + 1);
-        body.push(format!("{}{} {}{}", p.faint, group, "─".repeat(dashes), r));
-        for spec in rows {
-            let spec_part = format!("  {b}{}{:<colw$}{r}", p.primary, spec.usage, r = p.reset);
-            if inner >= indent + 24 {
-                body.extend(ui::wrap_desc(
-                    spec_part,
-                    2 + colw,
-                    indent,
-                    spec.desc,
-                    inner,
-                    r,
-                ));
-            } else {
-                body.push(fit(&spec_part, inner, r));
-                body.extend(ui::wrap_desc("  ".into(), 2, 2, spec.desc, inner, r));
-            }
-        }
-    }
-    body.push(String::new());
-    body.extend(ui::wrap_desc(
-        format!("{}examples:{}", p.faint, r),
-        9,
-        9,
-        "xin switch · xin hosts · xin doctor",
-        inner,
-        r,
-    ));
-    lines.extend(panel(p, "USAGE", "", &body, width));
-    lines
-}
-
-fn usage(err: bool) -> i32 {
-    let p = Paint::new(err);
-    let fd = if err {
-        libc::STDERR_FILENO
-    } else {
-        libc::STDOUT_FILENO
-    };
-    let width = ui::term_width_fd(fd).clamp(20, 80);
-    let out = help_lines(&p, err, width).join("\n") + "\n";
-    ui::print_guarded(&out, err);
-    if err {
-        2
-    } else {
-        0
-    }
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
@@ -244,20 +39,6 @@ fn levenshtein(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut cur);
     }
     prev[b.len()]
-}
-
-fn did_you_mean(word: &str) -> Option<&'static str> {
-    let mut best: Option<(&str, usize)> = None;
-    for spec in SPECS {
-        let d = levenshtein(word, spec.name);
-        if best.is_none_or(|(_, bd)| d < bd) {
-            best = Some((spec.name, d));
-        }
-    }
-    match best {
-        Some((name, d)) if d <= 2 => Some(name),
-        _ => None,
-    }
 }
 
 /// `XIN_DIRTY_WARNING` gate: on unless explicitly set to a falsy
@@ -501,18 +282,7 @@ fn cmd_status(explicit: Option<&Path>) -> i32 {
     code
 }
 
-fn cmd_hosts(root: &Path, args: &[String], p: &Paint) -> i32 {
-    let mut json = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => json = true,
-            "-h" | "--help" => {
-                println!("usage: xin hosts [--json]");
-                return 0;
-            }
-            other => return usage_line_err(&format!("xin hosts: unknown option {other}")),
-        }
-    }
+fn cmd_hosts(root: &Path, json: bool, p: &Paint) -> i32 {
     let hosts = flake::discover_hosts(root);
     if json {
         println!(
@@ -549,9 +319,7 @@ fn cmd_hosts(root: &Path, args: &[String], p: &Paint) -> i32 {
             })
             .collect()
     };
-    let title = "HOSTS".to_string();
-    let right = format!("{} hosts", hosts.len());
-    let out = panel(p, &title, &right, &lines, width);
+    let out = section(p, "HOSTS", &format!("{} hosts", hosts.len()), &lines, width);
     ui::print_guarded(&(out.join("\n") + "\n"), false);
     if hosts.is_empty() {
         1
@@ -559,18 +327,10 @@ fn cmd_hosts(root: &Path, args: &[String], p: &Paint) -> i32 {
         0
     }
 }
-fn cmd_flake(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
-    let sub = args.first().map(String::as_str).unwrap_or("show");
+fn cmd_flake(explicit: Option<&Path>, action: cli::FlakeAction, p: &Paint) -> i32 {
     let r = p.reset;
-    match sub {
-        "-h" | "--help" => {
-            println!("usage: xin flake [show|path]");
-            0
-        }
-        "show" => {
-            if args.len() > 1 {
-                return usage_line_err("xin flake [show|path]");
-            }
+    match action {
+        cli::FlakeAction::Show => {
             let resolved = flake::resolve_flake(explicit);
             let mut lines: Vec<String> = Vec::new();
             let right = match &resolved {
@@ -589,7 +349,7 @@ fn cmd_flake(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
                 p.faint, r
             ));
             let width = ui::term_width_fd(libc::STDOUT_FILENO).clamp(20, 80);
-            let out = panel(p, "FLAKE", &right, &lines, width);
+            let out = section(p, "FLAKE", &right, &lines, width);
             ui::print_guarded(&(out.join("\n") + "\n"), false);
             if resolved.is_err() {
                 1
@@ -597,27 +357,16 @@ fn cmd_flake(explicit: Option<&Path>, args: &[String], p: &Paint) -> i32 {
                 0
             }
         }
-        "path" => {
-            if args.len() > 1 {
-                return usage_line_err("xin flake path");
+        cli::FlakeAction::Path => match flake::resolve_flake(explicit) {
+            Ok(res) => {
+                println!("{}", res.root.display());
+                0
             }
-            match flake::resolve_flake(explicit) {
-                Ok(res) => {
-                    println!("{}", res.root.display());
-                    0
-                }
-                Err(e) => {
-                    err_line(&e);
-                    1
-                }
+            Err(e) => {
+                err_line(&e);
+                1
             }
-        }
-        other => {
-            err_line(&format!(
-                "unknown flake subcommand '{other}'. Valid: show, path"
-            ));
-            2
-        }
+        },
     }
 }
 
@@ -698,29 +447,17 @@ fn cmd_doctor(explicit: Option<&Path>, p: &Paint) -> i32 {
         (f, 0) => format!("{f} failing"),
         (f, w) => format!("{f} failing · {w} warning(s)"),
     };
-    let out = panel(p, "DOCTOR", &right, &lines, width);
+    let out = section(p, "DOCTOR", &right, &lines, width);
     ui::print_guarded(&(out.join("\n") + "\n"), false);
     if failures > 0 {
         err_line(&format!("doctor found {failures} issue(s)"));
         1
     } else {
-        println!("{}✓{} doctor: no issues", p.success, r);
         0
     }
 }
-fn cmd_check(root: &Path, args: &[String], p: &Paint) -> i32 {
-    let mut all = false;
-    let mut passthrough: Vec<String> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-a" | "--all" => all = true,
-            "-h" | "--help" => {
-                println!("usage: xin check [--all] [nix args]");
-                return 0;
-            }
-            other => passthrough.push(other.to_string()),
-        }
-    }
+fn cmd_check(root: &Path, cmd: &cli::CheckCmd, p: &Paint) -> i32 {
+    let all = cmd.all;
     println!(
         "{} checking flake in {}…",
         p.wrap(&p.primary, "xin"),
@@ -728,7 +465,7 @@ fn cmd_check(root: &Path, args: &[String], p: &Paint) -> i32 {
     );
     let _ = std::io::stdout().flush();
     let mut argv: Vec<String> = vec!["flake".into(), "check".into()];
-    argv.extend(passthrough);
+    argv.extend(cmd.args.iter().cloned());
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let code = match nix::run_status("nix", &refs, root) {
         Ok(c) => c,
@@ -772,194 +509,10 @@ fn cmd_check(root: &Path, args: &[String], p: &Paint) -> i32 {
     0
 }
 
-fn host_sugar(args: &[String], hosts: &[String]) -> Option<(String, Vec<String>)> {
-    let first = args.first()?;
-    if first.starts_with('-') || !hosts.iter().any(|h| h == first) {
-        return None;
-    }
-    if args
-        .iter()
-        .any(|a| a == "-H" || a == "--hostname" || a.starts_with("--hostname="))
-    {
-        return None;
-    }
-    Some((first.clone(), args[1..].to_vec()))
-}
-
 fn exec_or_err(program: &str, args: Vec<String>, cwd: &Path) -> i32 {
     let e = nix::exec(program, &args, cwd);
     err_line(&e);
     1
-}
-
-#[derive(Debug)]
-struct SysArgs {
-    host: Option<String>,
-    ask: bool,
-    dry: bool,
-    no_diff: bool,
-    diff_full: bool,
-    plain: bool,
-    specialisation: Option<String>,
-    update_all: bool,
-    update_inputs: Vec<String>,
-    passthrough: Vec<String>,
-}
-
-const ONE_VAL_FLAGS: &[&str] = &[
-    "-j",
-    "--max-jobs",
-    "--cores",
-    "--log-format",
-    "--builders",
-    "-I",
-    "--include",
-];
-const TWO_VAL_FLAGS: &[&str] = &["--option", "--override-input"];
-const NO_VAL_FLAGS: &[&str] = &[
-    "--impure",
-    "-L",
-    "--print-build-logs",
-    "-t",
-    "--show-trace",
-    "--refresh",
-    "--offline",
-    "--no-net",
-    "--fallback",
-    "-k",
-    "--keep-going",
-    "-K",
-    "--keep-failed",
-    "--repair",
-    "--accept-flake-config",
-    "--use-substitutes",
-    "-Q",
-    "--no-build-output",
-    "--recreate-lock-file",
-    "--no-update-lock-file",
-    "--no-write-lock-file",
-    "--no-use-registries",
-    "--commit-lock-file",
-    "--install-bootloader",
-];
-
-fn parse_system_args(cmd: &str, args: &[String], hosts: &[String]) -> Result<SysArgs, String> {
-    let mut out = SysArgs {
-        host: None,
-        ask: false,
-        dry: false,
-        no_diff: false,
-        diff_full: false,
-        plain: false,
-        specialisation: None,
-        update_all: false,
-        update_inputs: Vec::new(),
-        passthrough: Vec::new(),
-    };
-    let rest: Vec<String> = match host_sugar(args, hosts) {
-        Some((host, rest)) => {
-            out.host = Some(host);
-            rest
-        }
-        None => args.to_vec(),
-    };
-    let mut i = 0;
-    while i < rest.len() {
-        let tok = &rest[i];
-        let next = |i: usize, flag: &str| -> Result<String, String> {
-            rest.get(i + 1)
-                .cloned()
-                .ok_or_else(|| format!("{flag} needs a value"))
-        };
-        let mut consumed = 1usize;
-        match tok.as_str() {
-            "--" => {
-                out.passthrough.extend(rest[i + 1..].iter().cloned());
-                break;
-            }
-            "-a" | "--ask" => out.ask = true,
-            "-n" | "--dry" => out.dry = true,
-            "--no-diff" => out.no_diff = true,
-            "--diff-full" => out.diff_full = true,
-            "--plain" | "--no-rom" => out.plain = true,
-            "-u" | "--update" => out.update_all = true,
-            "-H" | "--hostname" => {
-                out.host = Some(next(i, tok)?);
-                consumed = 2;
-            }
-            "-s" | "--specialisation" => {
-                out.specialisation = Some(next(i, tok)?);
-                consumed = 2;
-            }
-            "-U" | "--update-input" => {
-                out.update_inputs.push(next(i, tok)?);
-                consumed = 2;
-            }
-            "--json" | "--pretty" | "--no-pretty" => {
-                return Err(format!(
-                    "{tok} is not supported (output-format flags replace --print-out-paths)"
-                ))
-            }
-            _ => {
-                if let Some(v) = tok.strip_prefix("--hostname=") {
-                    out.host = Some(v.to_string());
-                } else if let Some(v) = tok.strip_prefix("--specialisation=") {
-                    out.specialisation = Some(v.to_string());
-                } else if let Some(v) = tok.strip_prefix("--update-input=") {
-                    out.update_inputs.push(v.to_string());
-                } else if let Some(v) = tok.strip_prefix("--diff=") {
-                    match v {
-                        "full" => out.diff_full = true,
-                        "never" | "no" | "off" => out.no_diff = true,
-                        "auto" | "always" => {}
-                        other => return Err(format!("unknown --diff value '{other}'")),
-                    }
-                } else if tok.starts_with('-') {
-                    let eq_form = tok
-                        .split_once('=')
-                        .is_some_and(|(k, _)| ONE_VAL_FLAGS.contains(&k));
-                    if eq_form || (tok.len() > 2 && tok.starts_with("-j")) {
-                        out.passthrough.push(tok.clone());
-                    } else if ONE_VAL_FLAGS.contains(&tok.as_str()) {
-                        let v = next(i, tok)?;
-                        out.passthrough.push(tok.clone());
-                        out.passthrough.push(v);
-                        consumed = 2;
-                    } else if TWO_VAL_FLAGS.contains(&tok.as_str()) {
-                        let v1 = next(i, tok)?;
-                        let v2 = rest
-                            .get(i + 2)
-                            .cloned()
-                            .ok_or_else(|| format!("{tok} needs two values"))?;
-                        out.passthrough.push(tok.clone());
-                        out.passthrough.push(v1);
-                        out.passthrough.push(v2);
-                        consumed = 3;
-                    } else if NO_VAL_FLAGS.contains(&tok.as_str()) {
-                        out.passthrough.push(tok.clone());
-                    } else {
-                        return Err(format!(
-                            "unknown option {tok} (pass nix build args after --)"
-                        ));
-                    }
-                } else if cmd == "update" {
-                    out.update_inputs.push(tok.clone());
-                } else {
-                    return Err(format!("unexpected argument '{tok}'"));
-                }
-            }
-        }
-        i += consumed;
-    }
-    if let Some(s) = &out.specialisation {
-        if s.is_empty() || s.contains('/') || s == ".." || s == "." {
-            return Err(format!("invalid specialisation '{s}'"));
-        }
-    }
-    if cmd == "update" && out.update_inputs.is_empty() {
-        out.update_all = true;
-    }
-    Ok(out)
 }
 
 fn confirm_ask(prompt: &str) -> bool {
@@ -1048,16 +601,16 @@ fn activate(elev: &nix::Elevation, toplevel: &Path, mode: &str, cwd: &Path) -> i
     }
 }
 
-fn build_program(parsed: &SysArgs) -> bool {
+fn build_program(flags: &cli::SysFlags) -> bool {
     // true = rom, false = plain nix
-    !parsed.plain && nix::which("rom").is_some()
+    !flags.plain && nix::which("rom").is_some()
 }
 
-fn run_dry_build(root: &Path, host: &str, parsed: &SysArgs) -> i32 {
+fn run_dry_build(root: &Path, host: &str, flags: &cli::SysFlags) -> i32 {
     let attr = nix::toplevel_attr(host);
     let mut extra = vec!["--dry-run".to_string()];
-    extra.extend(parsed.passthrough.iter().cloned());
-    let (prog, argv): (&str, Vec<String>) = if build_program(parsed) {
+    extra.extend(flags.nix_args.iter().cloned());
+    let (prog, argv): (&str, Vec<String>) = if build_program(flags) {
         ("rom", nix::rom_build_args(&attr, &extra))
     } else {
         ("nix", nix::nix_build_args(&attr, &extra))
@@ -1072,14 +625,19 @@ fn run_dry_build(root: &Path, host: &str, parsed: &SysArgs) -> i32 {
     }
 }
 
-fn build_toplevel(root: &Path, host: &str, parsed: &SysArgs, p: &Paint) -> Result<PathBuf, i32> {
+fn build_toplevel(
+    root: &Path,
+    host: &str,
+    flags: &cli::SysFlags,
+    p: &Paint,
+) -> Result<PathBuf, i32> {
     let attr = nix::toplevel_attr(host);
     println!("{} building {}…", p.wrap(&p.primary, "xin"), host);
     let _ = std::io::stdout().flush();
-    let (prog, argv): (&str, Vec<String>) = if build_program(parsed) {
-        ("rom", nix::rom_build_args(&attr, &parsed.passthrough))
+    let (prog, argv): (&str, Vec<String>) = if build_program(flags) {
+        ("rom", nix::rom_build_args(&attr, &flags.nix_args))
     } else {
-        ("nix", nix::nix_build_args(&attr, &parsed.passthrough))
+        ("nix", nix::nix_build_args(&attr, &flags.nix_args))
     };
     match nix::run_capture_stdout(prog, &argv, root) {
         Ok((0, out)) => {
@@ -1104,29 +662,59 @@ fn activation_blocked(host: &str, hostname: Option<&str>) -> bool {
     matches!(hostname, Some(hn) if hn != host)
 }
 
-fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
+fn cmd_system(
+    root: &Path,
+    cmd: &str,
+    host_pos: Option<&str>,
+    targets: &[String],
+    flags: &cli::SysFlags,
+) -> i32 {
     let p = Paint::new(false);
-    match cmd {
-        "generations" => return cmd_generations(args, &p),
-        "rollback" => return cmd_rollback(args, &p),
-        "clean" => return cmd_clean(args, &p),
-        _ => {}
-    }
     let hosts = flake::discover_hosts(root);
-    let parsed = match parse_system_args(cmd, args, &hosts) {
-        Ok(v) => v,
-        Err(e) => {
-            err_line(&e);
-            return usage_line_err(&format!("xin {cmd} [host] [options] [-- nix args]"));
-        }
+    let mut inputs: Vec<String> = Vec::new();
+    let requested_host = if cmd == "update" {
+        let mut bare: Vec<String> = targets.to_vec();
+        let pos_host = if flags.hostname.is_none() {
+            match bare.first() {
+                Some(first) if hosts.contains(first) => Some(bare.remove(0)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        inputs.extend(bare);
+        inputs.extend(flags.update_input.iter().cloned());
+        flags.hostname.clone().or(pos_host)
+    } else {
+        inputs.extend(flags.update_input.iter().cloned());
+        flags
+            .hostname
+            .clone()
+            .or_else(|| host_pos.map(str::to_string))
     };
-    let host = match require_host(&hosts, parsed.host.clone()) {
+    if let Some(s) = &flags.specialisation {
+        if s.is_empty() || s.contains('/') || s == ".." || s == "." {
+            err_line(&format!("invalid specialisation '{s}'"));
+            return 2;
+        }
+    }
+    if let Some(tok) = flags
+        .nix_args
+        .iter()
+        .find(|a| matches!(a.as_str(), "--json" | "--pretty" | "--no-pretty"))
+    {
+        err_line(&format!(
+            "{tok} is not supported (output-format flags replace --print-out-paths)"
+        ));
+        return 2;
+    }
+    let host = match require_host(&hosts, requested_host) {
         Ok(h) => h,
         Err(code) => return code,
     };
     // Activating another host's closure on this machine is never right.
     let hn = flake::hostname();
-    if cmd != "build" && !parsed.dry && activation_blocked(&host, hn.as_deref()) {
+    if cmd != "build" && !flags.dry && activation_blocked(&host, hn.as_deref()) {
         err_line(&format!(
             "host '{host}' is not this machine (hostname '{}'); refusing to activate — use xin build {host} to build only",
             hn.as_deref().unwrap_or_default()
@@ -1139,17 +727,18 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
         }
     }
     let mode = if cmd == "update" { "switch" } else { cmd };
-    if cmd == "build" && parsed.dry {
-        return run_dry_build(root, &host, &parsed);
+    if cmd == "build" && flags.dry {
+        return run_dry_build(root, &host, flags);
     }
-    if parsed.update_all || !parsed.update_inputs.is_empty() {
-        if let Err(e) = validate_update_inputs(root, &parsed.update_inputs) {
+    let update_all = flags.update || (cmd == "update" && inputs.is_empty());
+    if update_all || !inputs.is_empty() {
+        if let Err(e) = validate_update_inputs(root, &inputs) {
             err_line(&e);
             return 1;
         }
         let mut argv: Vec<String> = vec!["flake".into(), "update".into()];
-        if !parsed.update_inputs.is_empty() {
-            argv.extend(parsed.update_inputs.iter().cloned());
+        if !inputs.is_empty() {
+            argv.extend(inputs.iter().cloned());
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         match nix::run_status("nix", &refs, root) {
@@ -1161,22 +750,22 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
             }
         }
     }
-    let built = match build_toplevel(root, &host, &parsed, &p) {
+    let built = match build_toplevel(root, &host, flags, &p) {
         Ok(b) => b,
         Err(c) => return c,
     };
-    let target = match activation_target(&built, parsed.specialisation.as_deref()) {
+    let target = match activation_target(&built, flags.specialisation.as_deref()) {
         Ok(t) => t,
         Err(e) => {
             err_line(&e);
             return 1;
         }
     };
-    if !parsed.no_diff {
+    if !flags.no_diff {
         print_diff(
             Path::new("/run/current-system"),
             &target,
-            parsed.diff_full,
+            flags.diff_full,
             &p,
         );
     }
@@ -1184,7 +773,7 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
         println!("{}✓{} built {}", p.success, p.reset, target.display());
         return 0;
     }
-    if parsed.dry {
+    if flags.dry {
         println!(
             "{}✓{} dry run: would {mode} {} ({})",
             p.success,
@@ -1194,7 +783,7 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
         );
         return 0;
     }
-    if parsed.ask && !confirm_ask(&format!("activate {host} ({mode})")) {
+    if flags.ask && !confirm_ask(&format!("activate {host} ({mode})")) {
         err_line("aborted");
         return 1;
     }
@@ -1220,18 +809,7 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
     activate(&elev, &target, mode, root)
 }
 
-fn cmd_generations(args: &[String], p: &Paint) -> i32 {
-    let mut json = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => json = true,
-            "-h" | "--help" => {
-                println!("usage: xin generations [--json]");
-                return 0;
-            }
-            other => return usage_line_err(&format!("xin generations: unknown option {other}")),
-        }
-    }
+fn cmd_generations(json: bool, p: &Paint) -> i32 {
     let gens = nix::list_system_generations();
     if json {
         let arr: Vec<serde_json::Value> = gens
@@ -1288,7 +866,7 @@ fn cmd_generations(args: &[String], p: &Paint) -> i32 {
             })
             .collect()
     };
-    let out = panel(
+    let out = section(
         p,
         "GENERATIONS",
         &format!("{} generations", gens.len()),
@@ -1303,74 +881,13 @@ fn cmd_generations(args: &[String], p: &Paint) -> i32 {
     }
 }
 
-fn cmd_rollback(args: &[String], p: &Paint) -> i32 {
-    let mut to: Option<u64> = None;
-    let mut ask = false;
-    let mut dry = false;
-    let mut no_diff = false;
-    let mut diff_full = false;
-    let mut spec: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        let take_next = |i: usize, flag: &str| -> Result<String, i32> {
-            args.get(i + 1).cloned().ok_or_else(|| {
-                err_line(&format!("{flag} needs a value"));
-                usage_line_err("xin rollback [--to N] [options]")
-            })
-        };
-        match tok {
-            "-h" | "--help" => {
-                println!("usage: xin rollback [--to N] [--ask] [--dry] [--no-diff]");
-                return 0;
-            }
-            "-a" | "--ask" => ask = true,
-            "-n" | "--dry" => dry = true,
-            "--no-diff" => no_diff = true,
-            "--diff-full" => diff_full = true,
-            "-t" | "--to" => {
-                let v = match take_next(i, tok) {
-                    Ok(v) => v,
-                    Err(c) => return c,
-                };
-                match v.parse::<u64>() {
-                    Ok(n) => {
-                        to = Some(n);
-                        i += 1;
-                    }
-                    Err(_) => {
-                        err_line(&format!("invalid generation '{v}'"));
-                        return 2;
-                    }
-                }
-            }
-            "-s" | "--specialisation" => {
-                let v = match take_next(i, tok) {
-                    Ok(v) => v,
-                    Err(c) => return c,
-                };
-                spec = Some(v);
-                i += 1;
-            }
-            _ => {
-                if let Some(v) = tok.strip_prefix("--to=") {
-                    match v.parse::<u64>() {
-                        Ok(n) => to = Some(n),
-                        Err(_) => {
-                            err_line(&format!("invalid generation '{v}'"));
-                            return 2;
-                        }
-                    }
-                } else if let Some(v) = tok.strip_prefix("--specialisation=") {
-                    spec = Some(v.to_string());
-                } else {
-                    err_line(&format!("xin rollback: unknown option {tok}"));
-                    return usage_line_err("xin rollback [--to N] [options]");
-                }
-            }
-        }
-        i += 1;
-    }
+fn cmd_rollback(cmd: &cli::RollbackCmd, p: &Paint) -> i32 {
+    let to = cmd.to;
+    let ask = cmd.ask;
+    let dry = cmd.dry;
+    let no_diff = cmd.no_diff;
+    let diff_full = cmd.diff_full;
+    let spec = cmd.specialisation.clone();
     let gens = nix::list_system_generations();
     if gens.is_empty() {
         err_line("no system generations found");
@@ -1436,71 +953,20 @@ fn cmd_rollback(args: &[String], p: &Paint) -> i32 {
     activate(&elev, &target_path, "switch", Path::new("."))
 }
 
-fn cmd_clean(args: &[String], p: &Paint) -> i32 {
-    let mut keep: usize = 5;
-    let mut keep_since: Option<u64> = None;
-    let mut dry = false;
-    let mut ask = false;
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        match tok {
-            "-h" | "--help" => {
-                println!("usage: xin clean [--keep N] [--keep-since DUR] [--dry] [--ask]");
-                return 0;
+fn cmd_clean(cmd: &cli::CleanCmd, p: &Paint) -> i32 {
+    let keep = cmd.keep;
+    let dry = cmd.dry;
+    let ask = cmd.ask;
+    let keep_since = match &cmd.keep_since {
+        Some(v) => match nix::parse_duration(v) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                err_line(&e);
+                return 2;
             }
-            "-n" | "--dry" => dry = true,
-            "-a" | "--ask" => ask = true,
-            "--keep" => {
-                let Some(v) = args.get(i + 1) else {
-                    return usage_line_err("xin clean --keep needs a value");
-                };
-                match v.parse::<usize>() {
-                    Ok(n) => keep = n,
-                    Err(_) => {
-                        err_line(&format!("invalid --keep value '{v}'"));
-                        return 2;
-                    }
-                }
-                i += 1;
-            }
-            "--keep-since" => {
-                let Some(v) = args.get(i + 1) else {
-                    return usage_line_err("xin clean --keep-since needs a value");
-                };
-                match nix::parse_duration(v) {
-                    Ok(d) => keep_since = Some(d),
-                    Err(e) => {
-                        err_line(&e);
-                        return 2;
-                    }
-                }
-                i += 1;
-            }
-            _ => {
-                if let Some(v) = tok.strip_prefix("--keep=") {
-                    match v.parse::<usize>() {
-                        Ok(n) => keep = n,
-                        Err(_) => {
-                            err_line(&format!("invalid --keep value '{v}'"));
-                            return 2;
-                        }
-                    }
-                } else if let Some(v) = tok.strip_prefix("--keep-since=") {
-                    match nix::parse_duration(v) {
-                        Ok(d) => keep_since = Some(d),
-                        Err(e) => {
-                            err_line(&e);
-                            return 2;
-                        }
-                    }
-                } else {
-                    return usage_line_err(&format!("xin clean: unknown option {tok}"));
-                }
-            }
-        }
-        i += 1;
-    }
+        },
+        None => None,
+    };
     let profiles = nix::discover_clean_profiles();
     let now = nix::epoch_secs(std::time::SystemTime::now());
     let mut plans: Vec<(nix::CleanProfile, Vec<nix::Generation>)> = Vec::new();
@@ -1547,7 +1013,7 @@ fn cmd_clean(args: &[String], p: &Paint) -> i32 {
     if plans.is_empty() {
         lines.push(format!("{}no profiles found to clean{}", p.faint, r));
     }
-    let out = panel(
+    let out = section(
         p,
         "CLEAN",
         &format!("keep {keep} · delete {total}"),
@@ -1703,25 +1169,19 @@ fn pkg_ref(pkg: &str) -> String {
     }
 }
 
-fn cmd_run(root: Option<&Path>, args: &[String]) -> i32 {
-    let Some(pkg) = args.first() else {
-        return usage_line_err("xin run <pkg> [args]");
-    };
+fn cmd_run(root: Option<&Path>, pkg: &str, args: &[String]) -> i32 {
     let mut argv = vec!["run".to_string()];
     argv.extend(nix::inputs_from_args(root));
     argv.push(pkg_ref(pkg));
     argv.push("--".into());
-    argv.extend(args[1..].iter().cloned());
+    argv.extend(args.iter().cloned());
     exec_or_err("nix", argv, root.unwrap_or(Path::new(".")))
 }
 
-fn cmd_shell_cmd(root: Option<&Path>, args: &[String]) -> i32 {
-    if args.is_empty() {
-        return usage_line_err("xin shell <pkg>...");
-    }
+fn cmd_shell_cmd(root: Option<&Path>, pkgs: &[String]) -> i32 {
     let mut argv = vec!["shell".to_string()];
     argv.extend(nix::inputs_from_args(root));
-    argv.extend(args.iter().map(|a| pkg_ref(a)));
+    argv.extend(pkgs.iter().map(|a| pkg_ref(a)));
     exec_or_err("nix", argv, root.unwrap_or(Path::new(".")))
 }
 
@@ -1751,239 +1211,85 @@ fn cmd_dir(root: &Path, p: &Paint) -> i32 {
     exec_or_err(&shell, Vec::new(), root)
 }
 
-/// Extra completable words per subcommand (flags and value enums).
-fn completion_words(cmd: &str) -> String {
-    let join = |groups: &[&[&str]]| -> String {
-        groups
-            .iter()
-            .flat_map(|g| g.iter())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    match cmd {
-        "build" | "boot" | "switch" | "test" | "update" => join(&[
-            &[
-                "-a",
-                "--ask",
-                "-n",
-                "--dry",
-                "--no-diff",
-                "--diff-full",
-                "--plain",
-                "--no-rom",
-                "-H",
-                "--hostname",
-                "-s",
-                "--specialisation",
-                "-U",
-                "--update-input",
-                "-u",
-                "--update",
-                "-h",
-                "--help",
-            ],
-            ONE_VAL_FLAGS,
-            TWO_VAL_FLAGS,
-            NO_VAL_FLAGS,
-        ]),
-        "generations" | "hosts" => "--json -h --help".into(),
-        "search" => "--json -j --limit --refresh -h --help".into(),
-        "rollback" => {
-            "-a --ask -n --dry --no-diff --diff-full -t --to -s --specialisation -h --help".into()
-        }
-        "clean" => "--keep --keep-since -n --dry -a --ask -h --help".into(),
-        "check" => "-a --all -h --help".into(),
-        "flake" => "show path -h --help".into(),
-        "completion" => "bash zsh fish -h --help".into(),
-        _ => "-h --help".into(),
-    }
+fn cmd_completion(shell: clap_complete::Shell) -> i32 {
+    let mut cmd = cli::Cli::command();
+    clap_complete::generate(shell, &mut cmd, "xin", &mut std::io::stdout());
+    let _ = std::io::stdout().flush();
+    0
 }
 
-fn completion_bash() -> String {
-    let cmds: Vec<&str> = SPECS.iter().map(|s| s.name).collect();
-    let mut out = String::from(
-        "# bash completion for xin (generated by `xin completion bash`)\n\
-         _xin() {\n    \
-         local cur words\n    \
-         COMPREPLY=()\n    \
-         cur=\"${COMP_WORDS[COMP_CWORD]}\"\n    \
-         if [[ $COMP_CWORD -eq 1 ]]; then\n        \
-         COMPREPLY=( $(compgen -W \"",
-    );
-    out.push_str(&cmds.join(" "));
-    out.push_str(" --help --version -h -V --flake\" -- \"$cur\") )\n        return\n    fi\n    case \"${COMP_WORDS[1]}\" in\n");
-    for s in SPECS {
-        out.push_str(&format!(
-            "        {}) words=\"{}\" ;;\n",
-            s.name,
-            completion_words(s.name)
-        ));
-    }
-    out.push_str("        *) words=\"\" ;;\n    esac\n    COMPREPLY=( $(compgen -W \"$words\" -- \"$cur\") )\n}\ncomplete -F _xin xin\n");
-    out
-}
-
-fn completion_zsh() -> String {
-    let mut out = String::from("#compdef xin\n_xin() {\n    local -a _cmds=(\n");
-    for s in SPECS {
-        out.push_str(&format!(
-            "        '{}:{}'\n",
-            s.name,
-            s.desc.replace('\'', "")
-        ));
-    }
-    out.push_str("    )\n    _arguments '1:command:->cmds' '*::arg:->args'\n    case $state in\n    cmds) _describe 'command' _cmds ;;\n    args)\n        case $words[1] in\n");
-    for s in SPECS {
-        out.push_str(&format!(
-            "            {}) compadd -- {} ;;\n",
-            s.name,
-            completion_words(s.name)
-        ));
-    }
-    out.push_str("        esac\n        ;;\n    esac\n}\n_xin \"$@\"\n");
-    out
-}
-
-fn completion_fish() -> String {
-    let cmds: Vec<&str> = SPECS.iter().map(|s| s.name).collect();
-    let mut out = String::from("# fish completion for xin (generated by `xin completion fish`)\n");
-    out.push_str(&format!(
-        "complete -c xin -f -n '__fish_use_subcommand' -a '{} --help --version -h -V --flake'\n",
-        cmds.join(" ")
-    ));
-    for s in SPECS {
-        out.push_str(&format!(
-            "complete -c xin -n '__fish_seen_subcommand_from {}' -a '{}'\n",
-            s.name,
-            completion_words(s.name)
-        ));
-    }
-    out
-}
-
-fn cmd_completion(args: &[String]) -> i32 {
-    let script: Option<String> = match args {
-        [shell] if shell == "bash" => Some(completion_bash()),
-        [shell] if shell == "zsh" => Some(completion_zsh()),
-        [shell] if shell == "fish" => Some(completion_fish()),
-        [h] if h == "-h" || h == "--help" => {
-            println!("usage: xin completion <bash|zsh|fish>");
-            return 0;
-        }
-        _ => None,
-    };
-    match script {
-        Some(s) => {
-            print!("{s}");
-            let _ = std::io::stdout().flush();
-            0
-        }
-        None => usage_line_err("xin completion <bash|zsh|fish>"),
-    }
-}
-
+/// Parse arguments and dispatch to the matching command.
 fn run() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut explicit: Option<PathBuf> = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        if args[idx] == "--flake" {
-            let Some(v) = args.get(idx + 1) else {
-                err_line("--flake needs a path");
-                return 2;
-            };
-            explicit = Some(PathBuf::from(v));
-            idx += 2;
-        } else if let Some(v) = args[idx].strip_prefix("--flake=") {
-            explicit = Some(PathBuf::from(v));
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    let rest = &args[idx..];
+    let cli = cli::Cli::parse();
+    let explicit = cli.flake.as_deref();
     let p = Paint::new(false);
-    let Some(cmd) = rest.first() else {
-        return cmd_status(explicit.as_deref());
-    };
-    if cmd == "--json" {
-        return if rest.len() == 1 {
-            cmd_status_json(explicit.as_deref())
+    let Some(command) = cli.command else {
+        return if cli.json {
+            cmd_status_json(explicit)
         } else {
-            usage_line_err("xin --json")
+            cmd_status(explicit)
         };
+    };
+    if cli.json {
+        err_line("--json only applies to `xin` without a subcommand");
+        return 2;
     }
-    let cargs: Vec<String> = rest[1..].to_vec();
-    match cmd.as_str() {
-        "--help" | "-h" | "help" => match cargs.first().and_then(|c| spec_by_name(c)) {
-            Some(spec) => {
-                println!("usage: xin {}\n\n{}", spec.usage, spec.desc);
-                0
+    match command {
+        cli::Command::Build(c) => run_sys(explicit, "build", c.host.as_deref(), &[], &c.flags),
+        cli::Command::Boot(c) => run_sys(explicit, "boot", c.host.as_deref(), &[], &c.flags),
+        cli::Command::Switch(c) => run_sys(explicit, "switch", c.host.as_deref(), &[], &c.flags),
+        cli::Command::Test(c) => run_sys(explicit, "test", c.host.as_deref(), &[], &c.flags),
+        cli::Command::Update(c) => run_sys(explicit, "update", None, &c.targets, &c.flags),
+        cli::Command::Generations(c) => cmd_generations(c.json, &p),
+        cli::Command::Rollback(c) => cmd_rollback(&c, &p),
+        cli::Command::Clean(c) => cmd_clean(&c, &p),
+        cli::Command::Check(c) => match resolve_or_err(explicit) {
+            Ok(root) => cmd_check(&root, &c, &p),
+            Err(code) => code,
+        },
+        cli::Command::Fmt(c) => match resolve_or_err(explicit) {
+            Ok(root) => cmd_fmt(&root, &c.args, &p),
+            Err(code) => code,
+        },
+        cli::Command::Dir => match resolve_or_err(explicit) {
+            Ok(root) => cmd_dir(&root, &p),
+            Err(code) => code,
+        },
+        cli::Command::Flake(c) => cmd_flake(explicit, c.action, &p),
+        cli::Command::Search(c) => match resolve_optional(explicit) {
+            Ok(root) => search::cmd(root.as_deref(), &c, &p),
+            Err(code) => code,
+        },
+        cli::Command::Run(c) => match resolve_optional(explicit) {
+            Ok(root) => {
+                let (pkg, rest) = c.values.split_first().expect("clap requires a package");
+                cmd_run(root.as_deref(), pkg, rest)
             }
-            None => usage(false),
-        },
-        "--version" | "-V" | "version" => {
-            println!("xin {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
-        "completion" => cmd_completion(&cargs),
-        "build" | "boot" | "switch" | "test" | "update" => {
-            match resolve_or_err(explicit.as_deref()) {
-                Ok(root) => cmd_system(&root, cmd, &cargs),
-                Err(code) => code,
-            }
-        }
-        // generations/rollback/clean act on this machine's profiles and
-        // must work without a resolved flake (e.g. xin clean as root).
-        "generations" | "rollback" | "clean" => cmd_system(Path::new("."), cmd, &cargs),
-        "check" => match resolve_or_err(explicit.as_deref()) {
-            Ok(root) => cmd_check(&root, &cargs, &p),
             Err(code) => code,
         },
-        "fmt" => match resolve_or_err(explicit.as_deref()) {
-            Ok(root) => cmd_fmt(&root, &cargs, &p),
+        cli::Command::Shell(c) => match resolve_optional(explicit) {
+            Ok(root) => cmd_shell_cmd(root.as_deref(), &c.pkgs),
             Err(code) => code,
         },
-        "dir" => {
-            if !cargs.is_empty() {
-                return usage_line_err("xin dir");
-            }
-            match resolve_or_err(explicit.as_deref()) {
-                Ok(root) => cmd_dir(&root, &p),
-                Err(code) => code,
-            }
-        }
-        "search" => match resolve_optional(explicit.as_deref()) {
-            Ok(root) => search::cmd(root.as_deref(), &cargs, &p),
+        cli::Command::Hosts(c) => match resolve_or_err(explicit) {
+            Ok(root) => cmd_hosts(&root, c.json, &p),
             Err(code) => code,
         },
-        "run" => match resolve_optional(explicit.as_deref()) {
-            Ok(root) => cmd_run(root.as_deref(), &cargs),
-            Err(code) => code,
-        },
-        "shell" => match resolve_optional(explicit.as_deref()) {
-            Ok(root) => cmd_shell_cmd(root.as_deref(), &cargs),
-            Err(code) => code,
-        },
-        "flake" => cmd_flake(explicit.as_deref(), &cargs, &p),
-        "hosts" => match resolve_or_err(explicit.as_deref()) {
-            Ok(root) => cmd_hosts(&root, &cargs, &p),
-            Err(code) => code,
-        },
-        "doctor" => {
-            if !cargs.is_empty() {
-                return usage_line_err("xin doctor");
-            }
-            cmd_doctor(explicit.as_deref(), &p)
-        }
-        other => {
-            let hint = did_you_mean(other)
-                .map(|s| format!(" — did you mean '{s}'?"))
-                .unwrap_or_default();
-            err_line(&format!("unknown command '{other}'{hint}"));
-            usage(true)
-        }
+        cli::Command::Doctor => cmd_doctor(explicit, &p),
+        cli::Command::Completion(c) => cmd_completion(c.shell),
+    }
+}
+
+fn run_sys(
+    explicit: Option<&Path>,
+    cmd: &str,
+    host_pos: Option<&str>,
+    targets: &[String],
+    flags: &cli::SysFlags,
+) -> i32 {
+    match resolve_or_err(explicit) {
+        Ok(root) => cmd_system(&root, cmd, host_pos, targets, flags),
+        Err(code) => code,
     }
 }
 
@@ -1994,33 +1300,59 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use ui::visible_width;
 
     #[test]
-    fn specs_are_unique_and_grouped() {
-        let mut names: Vec<&str> = SPECS.iter().map(|s| s.name).collect();
-        names.sort();
-        names.dedup();
-        assert_eq!(names.len(), SPECS.len());
-        for s in SPECS {
-            assert!(
-                GROUPS.contains(&s.group),
-                "{}: bad group {}",
-                s.name,
-                s.group
-            );
-            assert!(!s.usage.is_empty() && !s.desc.is_empty(), "{}", s.name);
-        }
-        assert!(spec_by_name("switch").is_some());
-        assert_eq!(spec_by_name("flake").map(|s| s.group), Some("FLAKE"));
-        assert!(spec_by_name("nope").is_none());
+    fn clap_parses_system_flags_and_passthrough() {
+        let cli = cli::Cli::try_parse_from([
+            "xin", "switch", "sandbox", "--ask", "-n", "--", "--impure", "-j", "8",
+        ])
+        .unwrap();
+        let Some(cli::Command::Switch(c)) = cli.command else {
+            panic!("expected switch");
+        };
+        assert_eq!(c.host.as_deref(), Some("sandbox"));
+        assert!(c.flags.ask && c.flags.dry);
+        assert_eq!(c.flags.nix_args, vec!["--impure", "-j", "8"]);
     }
 
     #[test]
-    fn did_you_mean_suggests_close_matches() {
-        assert_eq!(did_you_mean("swtich"), Some("switch"));
-        assert_eq!(did_you_mean("hostz"), Some("hosts"));
-        assert_eq!(did_you_mean("xyz"), None);
+    fn clap_parses_update_host_and_inputs() {
+        let cli = cli::Cli::try_parse_from(["xin", "update", "desktop", "nixpkgs", "-U", "sonora"])
+            .unwrap();
+        let Some(cli::Command::Update(c)) = cli.command else {
+            panic!("expected update");
+        };
+        assert_eq!(c.targets, vec!["desktop", "nixpkgs"]);
+        assert_eq!(c.flags.update_input, vec!["sonora"]);
+    }
+
+    #[test]
+    fn clap_rejects_bad_keep_and_unknown_flags() {
+        assert!(cli::Cli::try_parse_from(["xin", "clean", "--keep", "0"]).is_err());
+        assert!(cli::Cli::try_parse_from(["xin", "switch", "--bogus"]).is_err());
+        assert!(cli::Cli::try_parse_from(["xin", "help"]).is_err());
+    }
+
+    #[test]
+    fn clap_passes_trailing_args_through() {
+        let cli = cli::Cli::try_parse_from(["xin", "run", "firefox", "--help"]).unwrap();
+        let Some(cli::Command::Run(c)) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(c.values, vec!["firefox", "--help"]);
+        let cli = cli::Cli::try_parse_from(["xin", "check", "--all", "--no-build"]).unwrap();
+        let Some(cli::Command::Check(c)) = cli.command else {
+            panic!("expected check");
+        };
+        assert!(c.all);
+        assert_eq!(c.args, vec!["--no-build"]);
+        let cli = cli::Cli::try_parse_from(["xin", "fmt", "--check"]).unwrap();
+        let Some(cli::Command::Fmt(c)) = cli.command else {
+            panic!("expected fmt");
+        };
+        assert_eq!(c.args, vec!["--check"]);
     }
 
     #[test]
@@ -2037,30 +1369,6 @@ mod tests {
         assert!(activation_blocked("sandbox", Some("desktop")));
         assert!(!activation_blocked("desktop", Some("desktop")));
         assert!(!activation_blocked("desktop", None));
-    }
-
-    #[test]
-    fn completions_cover_every_command() {
-        for script in [completion_bash(), completion_zsh(), completion_fish()] {
-            for s in SPECS {
-                assert!(script.contains(s.name), "{script} missing {}", s.name);
-            }
-        }
-        assert!(completion_bash().contains("complete -F _xin xin"));
-        assert!(completion_zsh().starts_with("#compdef xin"));
-        assert!(completion_fish().contains("complete -c xin"));
-    }
-
-    #[test]
-    fn host_sugar_only_for_bare_known_host() {
-        let hosts = vec!["desktop".to_string(), "sandbox".to_string()];
-        let (h, rest) = host_sugar(&["sandbox".into(), "--foo".into()], &hosts).unwrap();
-        assert_eq!(h, "sandbox");
-        assert_eq!(rest, vec!["--foo"]);
-        assert!(host_sugar(&["-H".into(), "sandbox".into()], &hosts).is_none());
-        assert!(host_sugar(&["typo".into()], &hosts).is_none());
-        assert!(host_sugar(&["sandbox".into(), "-H".into(), "desktop".into()], &hosts).is_none());
-        assert!(host_sugar(&[], &hosts).is_none());
     }
 
     #[test]
@@ -2084,24 +1392,6 @@ mod tests {
         let err = validate_update_inputs(&root, &["scripts".into(), "sondra".into()]).unwrap_err();
         assert!(err.contains("sondra"), "{err}");
         std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn help_lines_fit_panel_width_and_contain_commands() {
-        let p = Paint::plain();
-        for w in [40usize, 80] {
-            let lines = help_lines(&p, false, w);
-            for l in &lines {
-                assert!(visible_width(l) <= w, "w={w}: {l:?}");
-            }
-            let joined = lines.join("\n");
-            assert!(joined.contains("USAGE"), "{w}");
-            assert!(joined.contains("switch"), "{w}");
-            assert!(joined.contains("hosts"), "{w}");
-            assert!(joined.contains("examples:"), "{w}");
-        }
-        let err_lines = help_lines(&p, true, 80);
-        assert!(err_lines[0].contains("USAGE"), "{:?}", err_lines[0]);
     }
 
     #[test]
@@ -2144,88 +1434,6 @@ mod tests {
         for v in ["0", "false", "no", "off"] {
             assert!(!dirty_warning_on(Some(v)), "{v:?} should suppress");
         }
-    }
-
-    #[test]
-    fn parse_system_args_hosts_flags_and_passthrough() {
-        let hosts = vec!["desktop".to_string(), "sandbox".to_string()];
-        // host sugar + own flags + nix flags + `--` tail
-        let args: Vec<String> = [
-            "sandbox",
-            "--ask",
-            "-n",
-            "--impure",
-            "-j",
-            "8",
-            "--option",
-            "k",
-            "v",
-            "--",
-            "--offline",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let p = parse_system_args("switch", &args, &hosts).unwrap();
-        assert_eq!(p.host.as_deref(), Some("sandbox"));
-        assert!(p.ask && p.dry);
-        assert_eq!(
-            p.passthrough,
-            vec!["--impure", "-j", "8", "--option", "k", "v", "--offline"]
-        );
-        // -H / --hostname= forms
-        let args: Vec<String> = ["-H", "desktop"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(
-            parse_system_args("build", &args, &hosts)
-                .unwrap()
-                .host
-                .as_deref(),
-            Some("desktop")
-        );
-        let args: Vec<String> = ["--hostname=sandbox"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(
-            parse_system_args("build", &args, &hosts)
-                .unwrap()
-                .host
-                .as_deref(),
-            Some("sandbox")
-        );
-        // unknown flags are rejected, directing to `--`
-        let args: Vec<String> = ["--bogus"].iter().map(|s| s.to_string()).collect();
-        let e = parse_system_args("switch", &args, &hosts).unwrap_err();
-        assert!(e.contains("--bogus") && e.contains("--"), "{e}");
-        // output-format flags rejected like nh (they eat --print-out-paths)
-        let args: Vec<String> = ["--json"].iter().map(|s| s.to_string()).collect();
-        assert!(parse_system_args("build", &args, &hosts).is_err());
-        // bare positionals rejected outside update
-        let args: Vec<String> = ["nope"].iter().map(|s| s.to_string()).collect();
-        assert!(parse_system_args("build", &args, &hosts).is_err());
-    }
-
-    #[test]
-    fn parse_system_args_update_inputs() {
-        let hosts = vec!["desktop".to_string()];
-        // bare input, no inputs (=> update all), and -U form
-        let args: Vec<String> = ["nixpkgs"].iter().map(|s| s.to_string()).collect();
-        let p = parse_system_args("update", &args, &hosts).unwrap();
-        assert_eq!(p.update_inputs, vec!["nixpkgs"]);
-        assert!(!p.update_all);
-        let p = parse_system_args("update", &[], &hosts).unwrap();
-        assert!(p.update_all && p.update_inputs.is_empty());
-        let args: Vec<String> = ["-U", "sonora"].iter().map(|s| s.to_string()).collect();
-        let p = parse_system_args("update", &args, &hosts).unwrap();
-        assert_eq!(p.update_inputs, vec!["sonora"]);
-        // host sugar still strips a leading host before inputs
-        let args: Vec<String> = ["desktop", "nixpkgs"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let p = parse_system_args("update", &args, &hosts).unwrap();
-        assert_eq!(p.host.as_deref(), Some("desktop"));
-        assert_eq!(p.update_inputs, vec!["nixpkgs"]);
     }
 
     #[test]

@@ -144,7 +144,10 @@
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
-            nativeBuildInputs = [ pkgs.makeWrapper ];
+            nativeBuildInputs = [
+              pkgs.makeWrapper
+              pkgs.installShellFiles
+            ];
 
             postInstall = ''
               wrapProgram $out/bin/xin \
@@ -152,6 +155,10 @@
                 pkgs.rom
                 pkgs.dix
               ]}
+              installShellCompletion --cmd xin \
+                --bash <($out/bin/xin completion bash) \
+                --fish <($out/bin/xin completion fish) \
+                --zsh <($out/bin/xin completion zsh)
             '';
 
             doCheck = true;

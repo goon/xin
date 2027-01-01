@@ -137,10 +137,11 @@ pub fn print_guarded(out: &str, err: bool) {
     };
     if err {
         eprint!("{text}");
+        let _ = std::io::stderr().flush();
     } else {
         print!("{text}");
+        let _ = std::io::stdout().flush();
     }
-    let _ = std::io::stdout().flush();
 }
 
 pub fn visible_width(s: &str) -> usize {
@@ -180,6 +181,13 @@ pub fn fit(s: &str, width: usize, reset: &str) -> String {
         return format!("{s}{:>width$}", "", width = width - vw);
     }
     if vw == width {
+        return s.to_string();
+    }
+    clip(s, width, reset)
+}
+
+pub fn clip(s: &str, width: usize, reset: &str) -> String {
+    if visible_width(s) <= width {
         return s.to_string();
     }
     let mut out = String::new();
@@ -279,58 +287,39 @@ pub fn panel(p: &Paint, title: &str, right: &str, lines: &[String], width: usize
     out
 }
 
-pub fn wrap_desc(
-    first: String,
-    first_vis: usize,
-    indent: usize,
-    desc: &str,
-    width: usize,
-    reset: &str,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = first;
-    let mut cur_vis = first_vis;
-    let mut fresh_vis = first_vis;
-    for word in desc.split_whitespace() {
-        let mut rest = word;
-        loop {
-            let wl = rest.chars().count();
-            if cur_vis + 1 + wl <= width {
-                cur.push(' ');
-                cur.push_str(rest);
-                cur_vis += 1 + wl;
-                break;
-            }
-            if cur_vis > fresh_vis {
-                lines.push(fit(&cur, width, reset));
-                cur = " ".repeat(indent);
-                cur_vis = indent;
-                fresh_vis = indent;
-                continue;
-            }
-            let take = width.saturating_sub(cur_vis + 1);
-            if take == 0 {
-                break;
-            }
-            let cut = rest
-                .char_indices()
-                .nth(take)
-                .map(|(i, _)| i)
-                .unwrap_or(rest.len());
-            cur.push(' ');
-            cur.push_str(&rest[..cut]);
-            lines.push(fit(&cur, width, reset));
-            rest = &rest[cut..];
-            cur = " ".repeat(indent);
-            cur_vis = indent;
-            fresh_vis = indent;
-            if rest.is_empty() {
-                break;
-            }
+pub fn section(p: &Paint, title: &str, right: &str, lines: &[String], width: usize) -> Vec<String> {
+    let r = p.reset;
+    let b = p.bold();
+    let title_w = visible_width(title);
+    let mut right_s = right.to_string();
+    let mut right_w = visible_width(&right_s);
+    if right_w > 0 && 2 + title_w + 1 + 3 + 1 + right_w > width {
+        right_s.clear();
+        right_w = 0;
+    }
+    let fixed = 2 + title_w + 1 + usize::from(right_w > 0) * (1 + right_w);
+    let dashes = width.saturating_sub(fixed).max(1);
+    let mut heading = format!(
+        "{} {b}{}{}{r} {}",
+        p.wrap(&p.primary, "▌"),
+        p.primary,
+        title,
+        p.wrap(&p.faint, &"─".repeat(dashes)),
+    );
+    if right_w > 0 {
+        heading.push(' ');
+        heading.push_str(&p.wrap(&p.muted, &right_s));
+    }
+    let mut out = vec![clip(&heading, width, r)];
+    let body_w = width.saturating_sub(2);
+    for line in lines {
+        if line.is_empty() {
+            out.push(String::new());
+        } else {
+            out.push(format!("  {}", clip(line, body_w, r)));
         }
     }
-    lines.push(fit(&cur, width, reset));
-    lines
+    out
 }
 
 #[cfg(test)]
@@ -386,24 +375,27 @@ mod tests {
     }
 
     #[test]
-    fn plain_header_is_verbatim() {
-        assert_eq!(Paint::plain().header(), HEADER);
-    }
-
-    #[test]
-    fn wrap_desc_fits_width() {
-        for w in [16usize, 30, 76] {
-            let lines = wrap_desc(
-                "  switch".into(),
-                8,
-                10,
-                "build and activate the new configuration right now please",
+    fn section_heading_and_rows_fit_width() {
+        let p = Paint::plain();
+        for w in [20usize, 40, 80] {
+            let lines = section(
+                &p,
+                "HOSTS",
+                "3 hosts",
+                &["● desktop".into(), "laptop".into()],
                 w,
-                "",
             );
             for l in &lines {
                 assert!(visible_width(l) <= w, "w={w}: {l:?}");
             }
+            assert!(lines[0].contains("HOSTS"), "{:?}", lines[0]);
         }
+        let narrow = section(&p, "HOSTS", "too much right info", &[], 16);
+        assert!(!narrow[0].contains("too much"), "{:?}", narrow[0]);
+    }
+
+    #[test]
+    fn plain_header_is_verbatim() {
+        assert_eq!(Paint::plain().header(), HEADER);
     }
 }
