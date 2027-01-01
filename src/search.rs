@@ -119,10 +119,11 @@ fn highlight_styled(text: &str, query: &str, p: &Paint, base: &str) -> String {
     if p.mode == 0 {
         return text.to_string();
     }
+    // ASCII-only folding keeps byte offsets aligned with `text`.
     let terms: Vec<String> = query
         .split_whitespace()
         .filter(|t| !t.is_empty())
-        .map(|t| t.to_lowercase())
+        .map(|t| t.to_ascii_lowercase())
         .collect();
     if terms.is_empty() {
         if base.is_empty() {
@@ -130,7 +131,7 @@ fn highlight_styled(text: &str, query: &str, p: &Paint, base: &str) -> String {
         }
         return format!("{base}{text}{}", p.reset);
     }
-    let lower = text.to_lowercase();
+    let lower = text.to_ascii_lowercase();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for term in &terms {
         let mut from = 0;
@@ -1307,6 +1308,12 @@ mod tests {
             assert!(out.contains("\x1b["), "{out}");
             assert!(ui::visible_width(&out) == "FirefoxFox".len(), "{out}");
         }
+        let mut colored = Paint::plain();
+        colored.mode = 1;
+        colored.primary = "\x1b[96m".into();
+        colored.reset = "\x1b[0m";
+        let out = highlight_styled("İx", "x", &colored, "");
+        assert!(out.contains("\x1b[96mx"), "{out}");
     }
 
     #[test]
