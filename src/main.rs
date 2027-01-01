@@ -1143,11 +1143,9 @@ fn cmd_system(root: &Path, cmd: &str, args: &[String]) -> i32 {
         return run_dry_build(root, &host, &parsed);
     }
     if parsed.update_all || !parsed.update_inputs.is_empty() {
-        if parsed.update_inputs.len() == 1 && is_input_name(&parsed.update_inputs[0]) {
-            if let Err(e) = check_input(root, &parsed.update_inputs) {
-                err_line(&e);
-                return 1;
-            }
+        if let Err(e) = validate_update_inputs(root, &parsed.update_inputs) {
+            err_line(&e);
+            return 1;
         }
         let mut argv: Vec<String> = vec!["flake".into(), "update".into()];
         if !parsed.update_inputs.is_empty() {
@@ -1567,7 +1565,7 @@ fn cmd_clean(args: &[String], p: &Paint) -> i32 {
     }
     let needs_elev = plans
         .iter()
-        .any(|(prof, del)| !del.is_empty() && prof.dir.starts_with("/nix/var/nix/profiles"));
+        .any(|(prof, del)| clean_profile_needs_elev(prof, del));
     let elev = if needs_elev {
         match nix::prepare_elevation() {
             Ok(e) => e,
@@ -1590,7 +1588,7 @@ fn cmd_clean(args: &[String], p: &Paint) -> i32 {
         if paths.is_empty() {
             continue;
         }
-        if prof.dir.starts_with("/nix/var/nix/profiles") {
+        if !paths.is_empty() && clean_profile_needs_elev(prof, del) {
             match nix::remove_files_elevated(&elev, &paths) {
                 Ok(0) => {}
                 Ok(c) => {
@@ -1613,7 +1611,14 @@ fn cmd_clean(args: &[String], p: &Paint) -> i32 {
     }
     println!("{} collecting garbage…", p.wrap(&p.primary, "xin"));
     let _ = std::io::stdout().flush();
-    match nix::run_status("nix-collect-garbage", &[], Path::new(".")) {
+    let gc =
+        nix::which("nix-collect-garbage").unwrap_or_else(|| PathBuf::from("nix-collect-garbage"));
+    let res = if needs_elev {
+        nix::run_elevated(&elev, &gc, &[], Path::new("."))
+    } else {
+        nix::run_status(&gc.to_string_lossy(), &[], Path::new("."))
+    };
+    match res {
         Ok(0) => {
             println!("{}✓{} clean complete", p.success, r);
             0
@@ -1624,6 +1629,10 @@ fn cmd_clean(args: &[String], p: &Paint) -> i32 {
             1
         }
     }
+}
+
+fn clean_profile_needs_elev(prof: &nix::CleanProfile, del: &[nix::Generation]) -> bool {
+    !del.is_empty() && prof.dir.starts_with(nix::system_profile_dir())
 }
 
 fn cmd_fmt(root: &Path, args: &[String], p: &Paint) -> i32 {
@@ -1661,8 +1670,7 @@ fn nearest<'a>(word: &str, options: &'a [String]) -> Option<&'a str> {
     }
 }
 
-fn check_input(root: &Path, rest: &[String]) -> Result<(), String> {
-    let [input] = rest else { return Ok(()) };
+fn check_input(root: &Path, input: &str) -> Result<(), String> {
     if !is_input_name(input) {
         return Ok(());
     }
@@ -1678,6 +1686,13 @@ fn check_input(root: &Path, rest: &[String]) -> Result<(), String> {
         "unknown flake input '{input}'{hint} (valid: {})",
         known.join(", ")
     ))
+}
+
+fn validate_update_inputs(root: &Path, inputs: &[String]) -> Result<(), String> {
+    for input in inputs {
+        check_input(root, input)?;
+    }
+    Ok(())
 }
 
 fn pkg_ref(pkg: &str) -> String {
@@ -2057,14 +2072,17 @@ mod tests {
             r#"{"nodes":{"root":{"inputs":{"scripts":"scripts","sonora":"sonora"}}}}"#,
         )
         .unwrap();
-        assert!(check_input(&root, &["scripts".to_string()]).is_ok());
-        assert!(check_input(&root, &["--ask".to_string()]).is_ok());
-        assert!(check_input(&root, &["./x".to_string()]).is_ok());
-        assert!(check_input(&root, &[]).is_ok());
-        let err = check_input(&root, &["strdit".to_string()]).unwrap_err();
+        assert!(check_input(&root, "scripts").is_ok());
+        assert!(check_input(&root, "--ask").is_ok());
+        assert!(check_input(&root, "./x").is_ok());
+        let err = check_input(&root, "strdit").unwrap_err();
         assert!(err.contains("strdit") && err.contains("sonora"), "{err}");
-        let err = check_input(&root, &["scirpts".to_string()]).unwrap_err();
+        let err = check_input(&root, "scirpts").unwrap_err();
         assert!(err.contains("did you mean 'scripts'"), "{err}");
+        let both = validate_update_inputs(&root, &["scripts".into(), "sonora".into()]);
+        assert!(both.is_ok());
+        let err = validate_update_inputs(&root, &["scripts".into(), "sondra".into()]).unwrap_err();
+        assert!(err.contains("sondra"), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2084,6 +2102,31 @@ mod tests {
         }
         let err_lines = help_lines(&p, true, 80);
         assert!(err_lines[0].contains("USAGE"), "{:?}", err_lines[0]);
+    }
+
+    #[test]
+    fn clean_elevation_only_for_system_profiles_with_deletions() {
+        let gen = nix::Generation {
+            number: 1,
+            link: PathBuf::from("/x"),
+            target: PathBuf::from("/x"),
+            modified: 0,
+            current: false,
+            nixos_version: String::new(),
+        };
+        let sys = nix::CleanProfile {
+            dir: nix::system_profile_dir(),
+            base: "system".into(),
+            generations: vec![],
+        };
+        let xdg = nix::CleanProfile {
+            dir: PathBuf::from("/home/u/.local/state/nix/profiles"),
+            base: "profile".into(),
+            generations: vec![],
+        };
+        assert!(clean_profile_needs_elev(&sys, std::slice::from_ref(&gen)));
+        assert!(!clean_profile_needs_elev(&sys, &[]));
+        assert!(!clean_profile_needs_elev(&xdg, &[gen]));
     }
 
     #[test]
