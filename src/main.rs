@@ -420,8 +420,7 @@ fn status_lines(
     panels.push(panel(p, "04 · COMMANDS", "", &cmd_lines, width));
 
     let mut out: Vec<String> = Vec::new();
-    for (i, l) in p.header().split('\n').enumerate() {
-        let _ = i;
+    for l in p.header().split('\n') {
         out.push(fit(l, width, r));
     }
     out.push(String::new());
@@ -867,12 +866,12 @@ fn parse_system_args(cmd: &str, args: &[String], hosts: &[String]) -> Result<Sys
     let mut i = 0;
     while i < rest.len() {
         let tok = &rest[i];
-        let next = |out: &SysArgs, i: usize, flag: &str| -> Result<String, String> {
-            let _ = out;
+        let next = |i: usize, flag: &str| -> Result<String, String> {
             rest.get(i + 1)
                 .cloned()
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
+        let mut consumed = 1usize;
         match tok.as_str() {
             "--" => {
                 out.passthrough.extend(rest[i + 1..].iter().cloned());
@@ -884,9 +883,18 @@ fn parse_system_args(cmd: &str, args: &[String], hosts: &[String]) -> Result<Sys
             "--diff-full" => out.diff_full = true,
             "--plain" | "--no-rom" => out.plain = true,
             "-u" | "--update" => out.update_all = true,
-            "-H" | "--hostname" => out.host = Some(next(&out, i, tok.as_str())?),
-            "-s" | "--specialisation" => out.specialisation = Some(next(&out, i, tok.as_str())?),
-            "-U" | "--update-input" => out.update_inputs.push(next(&out, i, tok.as_str())?),
+            "-H" | "--hostname" => {
+                out.host = Some(next(i, tok)?);
+                consumed = 2;
+            }
+            "-s" | "--specialisation" => {
+                out.specialisation = Some(next(i, tok)?);
+                consumed = 2;
+            }
+            "-U" | "--update-input" => {
+                out.update_inputs.push(next(i, tok)?);
+                consumed = 2;
+            }
             "--json" | "--pretty" | "--no-pretty" => {
                 return Err(format!(
                     "{tok} is not supported (output-format flags replace --print-out-paths)"
@@ -895,51 +903,30 @@ fn parse_system_args(cmd: &str, args: &[String], hosts: &[String]) -> Result<Sys
             _ => {
                 if let Some(v) = tok.strip_prefix("--hostname=") {
                     out.host = Some(v.to_string());
-                    i += 1;
-                    continue;
-                }
-                if let Some(v) = tok.strip_prefix("--specialisation=") {
+                } else if let Some(v) = tok.strip_prefix("--specialisation=") {
                     out.specialisation = Some(v.to_string());
-                    i += 1;
-                    continue;
-                }
-                if let Some(v) = tok.strip_prefix("--update-input=") {
+                } else if let Some(v) = tok.strip_prefix("--update-input=") {
                     out.update_inputs.push(v.to_string());
-                    i += 1;
-                    continue;
-                }
-                if let Some(v) = tok.strip_prefix("--diff=") {
+                } else if let Some(v) = tok.strip_prefix("--diff=") {
                     match v {
                         "full" => out.diff_full = true,
                         "never" | "no" | "off" => out.no_diff = true,
                         "auto" | "always" => {}
                         other => return Err(format!("unknown --diff value '{other}'")),
                     }
-                    i += 1;
-                    continue;
-                }
-                if tok.starts_with('-') {
-                    if let Some((k, _)) = tok.split_once('=') {
-                        if ONE_VAL_FLAGS.contains(&k) {
-                            out.passthrough.push(tok.clone());
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    if tok.len() > 2 && tok.starts_with("-j") {
+                } else if tok.starts_with('-') {
+                    let eq_form = tok
+                        .split_once('=')
+                        .is_some_and(|(k, _)| ONE_VAL_FLAGS.contains(&k));
+                    if eq_form || (tok.len() > 2 && tok.starts_with("-j")) {
                         out.passthrough.push(tok.clone());
-                        i += 1;
-                        continue;
-                    }
-                    if ONE_VAL_FLAGS.contains(&tok.as_str()) {
-                        let v = next(&out, i, tok.as_str())?;
+                    } else if ONE_VAL_FLAGS.contains(&tok.as_str()) {
+                        let v = next(i, tok)?;
                         out.passthrough.push(tok.clone());
                         out.passthrough.push(v);
-                        i += 2;
-                        continue;
-                    }
-                    if TWO_VAL_FLAGS.contains(&tok.as_str()) {
-                        let v1 = next(&out, i, tok.as_str())?;
+                        consumed = 2;
+                    } else if TWO_VAL_FLAGS.contains(&tok.as_str()) {
+                        let v1 = next(i, tok)?;
                         let v2 = rest
                             .get(i + 2)
                             .cloned()
@@ -947,30 +934,22 @@ fn parse_system_args(cmd: &str, args: &[String], hosts: &[String]) -> Result<Sys
                         out.passthrough.push(tok.clone());
                         out.passthrough.push(v1);
                         out.passthrough.push(v2);
-                        i += 3;
-                        continue;
-                    }
-                    if NO_VAL_FLAGS.contains(&tok.as_str()) {
+                        consumed = 3;
+                    } else if NO_VAL_FLAGS.contains(&tok.as_str()) {
                         out.passthrough.push(tok.clone());
-                        i += 1;
-                        continue;
+                    } else {
+                        return Err(format!(
+                            "unknown option {tok} (pass nix build args after --)"
+                        ));
                     }
-                    return Err(format!(
-                        "unknown option {tok} (pass nix build args after --)"
-                    ));
-                }
-                if cmd == "update" {
+                } else if cmd == "update" {
                     out.update_inputs.push(tok.clone());
                 } else {
                     return Err(format!("unexpected argument '{tok}'"));
                 }
             }
         }
-        // flags with values consumed the following token(s)
-        i += match tok.as_str() {
-            "-H" | "--hostname" | "-s" | "--specialisation" | "-U" | "--update-input" => 2,
-            _ => 1,
-        };
+        i += consumed;
     }
     if let Some(s) = &out.specialisation {
         if s.is_empty() || s.contains('/') || s == ".." || s == "." {
@@ -1076,23 +1055,13 @@ fn build_program(parsed: &SysArgs) -> bool {
 
 fn run_dry_build(root: &Path, host: &str, parsed: &SysArgs) -> i32 {
     let attr = nix::toplevel_attr(host);
-    let (prog, mut argv): (&str, Vec<String>) = if build_program(parsed) {
-        (
-            "rom",
-            vec![
-                "build".into(),
-                attr.clone(),
-                "--".into(),
-                "--dry-run".into(),
-            ],
-        )
+    let mut extra = vec!["--dry-run".to_string()];
+    extra.extend(parsed.passthrough.iter().cloned());
+    let (prog, argv): (&str, Vec<String>) = if build_program(parsed) {
+        ("rom", nix::rom_build_args(&attr, &extra))
     } else {
-        (
-            "nix",
-            vec!["build".into(), attr.clone(), "--dry-run".into()],
-        )
+        ("nix", nix::nix_build_args(&attr, &extra))
     };
-    argv.extend(parsed.passthrough.iter().cloned());
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     match nix::run_status(prog, &refs, root) {
         Ok(c) => c,
@@ -1768,26 +1737,51 @@ fn cmd_dir(root: &Path, p: &Paint) -> i32 {
 }
 
 /// Extra completable words per subcommand (flags and value enums).
-fn completion_words(cmd: &str) -> &'static str {
+fn completion_words(cmd: &str) -> String {
+    let join = |groups: &[&[&str]]| -> String {
+        groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     match cmd {
-        "build" | "boot" | "switch" | "test" | "update" => {
-            "-a --ask -n --dry --no-diff --diff-full --plain --no-rom -H --hostname \
-             -s --specialisation -U --update-input -u --update -j --max-jobs --cores \
-             --builders --option --override-input -I --include --impure -L \
-             --print-build-logs -t --show-trace --refresh --offline --no-net \
-             --fallback -k --keep-going -K --keep-failed --repair \
-             --accept-flake-config --use-substitutes -Q --no-build-output -h --help"
-        }
-        "generations" | "hosts" => "--json -h --help",
-        "search" => "--json -j --limit --refresh -h --help",
+        "build" | "boot" | "switch" | "test" | "update" => join(&[
+            &[
+                "-a",
+                "--ask",
+                "-n",
+                "--dry",
+                "--no-diff",
+                "--diff-full",
+                "--plain",
+                "--no-rom",
+                "-H",
+                "--hostname",
+                "-s",
+                "--specialisation",
+                "-U",
+                "--update-input",
+                "-u",
+                "--update",
+                "-h",
+                "--help",
+            ],
+            ONE_VAL_FLAGS,
+            TWO_VAL_FLAGS,
+            NO_VAL_FLAGS,
+        ]),
+        "generations" | "hosts" => "--json -h --help".into(),
+        "search" => "--json -j --limit --refresh -h --help".into(),
         "rollback" => {
-            "-a --ask -n --dry --no-diff --diff-full -t --to -s --specialisation -h --help"
+            "-a --ask -n --dry --no-diff --diff-full -t --to -s --specialisation -h --help".into()
         }
-        "clean" => "--keep --keep-since -n --dry -a --ask -h --help",
-        "check" => "-a --all -h --help",
-        "flake" => "show path -h --help",
-        "completion" => "bash zsh fish -h --help",
-        _ => "-h --help",
+        "clean" => "--keep --keep-since -n --dry -a --ask -h --help".into(),
+        "check" => "-a --all -h --help".into(),
+        "flake" => "show path -h --help".into(),
+        "completion" => "bash zsh fish -h --help".into(),
+        _ => "-h --help".into(),
     }
 }
 

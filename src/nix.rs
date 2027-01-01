@@ -4,16 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn which(cmd: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(cmd);
-        if let Ok(meta) = std::fs::metadata(&cand) {
-            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    find_in(&std::env::var_os("PATH")?, cmd)
 }
 
 /// Input names declared in <root>/flake.lock, if readable.
